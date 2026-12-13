@@ -24,3 +24,22 @@ class CandidateStageTest(unittest.TestCase):
     def test_no_official_update_prompt(self):
         for path in self.java.glob('*.java'):
             self.assertNotIn('UpdateCheck.onLaunch(', path.read_text(), path.name)
+
+    def test_macos_audio(self):
+        from check_lab import verify_mac_audio
+        from io import BytesIO
+        from zipfile import ZipFile
+        source = self.root/'build/guest-audio-mac'
+        self.assertTrue(source.is_symlink())
+        self.assertEqual(source.readlink(), lab.ROOT/'build/guest-audio-mac')
+        main = (self.java/'MainActivity.java').read_text()
+        self.assertIn('this::syncMacVolume', main)
+        self.assertNotIn('setStreamVolume(', main)
+        folder = 'assets/audio-mac/iDroidAudio.driver/Contents/'
+        with ZipFile(BytesIO(), 'w') as z:
+            with self.assertRaises(KeyError):
+                verify_mac_audio(z)
+            z.write(lab.ROOT/'guest/audio/Info-mac.plist', folder+'Info.plist')
+            z.writestr(folder+'MacOS/iDroidAudio', b'bad')
+            with self.assertRaises(ValueError):
+                verify_mac_audio(z)

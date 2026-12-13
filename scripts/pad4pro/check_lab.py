@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Verify real APK contents and signer before any installation."""
 import hashlib
+import plistlib
 import re
 import subprocess as sp
 from zipfile import ZipFile
@@ -22,6 +23,16 @@ def signer(apk):
                        output('apksigner','verify','--print-certs',apk),re.M)
     require(len(certs)==1, 'Expected one verified signer')
     return certs[0]
+
+
+def verify_mac_audio(z):
+    path = 'assets/audio-mac/iDroidAudio.driver/Contents/'
+    info = plistlib.loads(z.read(path+'Info.plist'))
+    require(info.get('CFBundleExecutable') == 'iDroidAudio' and
+            'MacOSX' in info.get('CFBundleSupportedPlatforms', []), 'Wrong macOS audio bundle')
+    binary = z.read(path+'MacOS/iDroidAudio')
+    require(len(binary) >= 32 and binary[:8] == bytes.fromhex('cffaedfe0c000001'),
+            'Missing arm64 macOS audio plug-in')
 
 
 def verify(apk, official):
@@ -47,6 +58,7 @@ def verify(apk, official):
             f"launchable-activity: name='{PKG}.MainActivity'" in labels,'Wrong launcher')
     with ZipFile(apk) as z:
         require(z.testzip() is None, 'Corrupt APK')
+        verify_mac_audio(z)
         dex = z.read('classes.dex')
         require(ORIG.encode() not in dex and b'dev/idroid/panel' not in dex and
                 b'@dev.pad4pro.lab.gpu' in dex and b'dev.pad4pro.lab.logs' in dex,
