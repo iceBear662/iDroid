@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Stage a private test app. Never edit upstream paths or deploy an APK."""
+from pathlib import Path
+import os
+import secrets
+import shutil
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+PKG = 'dev.pad4pro.lab'
+ORIG = 'dev.idroid.panel'
+KEYS = ROOT/'work/pad/sign'
+OUT = ROOT/'build/pad4pro'
+ICON = """<vector xmlns:android="http://schemas.android.com/apk/res/android"
+ android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+ <path android:fillColor="#56DDCB" android:pathData="M28,33H80V69H28Z M33,38V64H75V38Z" android:fillType="evenOdd"/>
+ <path android:fillColor="#FFFFFF" android:pathData="M42,74H66V78H42Z M41,43L51,51L41,59L38,55L44,51L38,47Z M53,55H68V59H53Z"/>
+</vector>
+"""
+
+
+def replace(path, old, new):
+    s = path.read_text()
+    if s.count(old) != 1:
+        raise RuntimeError(f'Review upstream change in {path.name}: {old!r}')
+    path.write_text(s.replace(old, new))
+
+
+def stage(d):
+    shutil.copytree(ROOT/'app', d/'app')
+    for src in ['kernel/display_link.h','tools/display-relay.c','scripts/build-apk.sh',
+                'scripts/build-fwprep.sh','LICENSE']:
+        p = d/src
+        p.parent.mkdir(exist_ok=True)
+        shutil.copy2(ROOT/src,p)
+    (d/'tools/fwprep').symlink_to(ROOT/'tools/fwprep')
+    (d/'build/android').mkdir(parents=True)
+    for folder in ['gpu','camera','guest-dns','guest-installer','guest-audio','android/ikernel']:
+        (d/'build'/folder).symlink_to(ROOT/'build'/folder)
+    for p in (d/'app').rglob('*'):
+        if p.suffix in ('.java','.xml','.c'):
+            text = p.read_text().replace(ORIG,PKG).replace('dev_idroid_panel','dev_pad4pro_lab')
+            if p.suffix == '.xml':
+                text = text.replace('iDroid','PadLab')
+            p.write_text(text)
+    res = d/'app/res/drawable'
+    for icon in ['foreground','monochrome']:
+        (res/f'ic_launcher_{icon}.xml').write_text(ICON)
+    java = d/'app/src/dev/idroid/panel'
+    shutil.copy2(ROOT/'scripts/pad4pro/BootAnimation.java.in',java/'BootAnimation.java')
+    # Do not register an alternate IPA share target or handle external imports.
+    manifest = d/'app/AndroidManifest.xml'
+    s = manifest.read_text()
+    begin = s.index('<activity\n            android:name=".InstallActivity"')
+    end = s.index('</activity>',begin)+len('</activity>')
+    manifest.write_text(s[:begin]+s[end:])
+    replace(java/'PanelLink.java','int PORT = 27042;', 'int PORT = 28142;')
+    kernel = java/'Kernel.java'
+    replace(kernel,'if (override == null && port != PanelLink.PORT)', 'if (override == null)')
+    replace(kernel,'int port = override != null ? override : freePorts();',
+            '''int port = override != null ? override : freePorts();
+        if (port < PanelLink.PORT || port >= PanelLink.PORT + 34 || (port & 1) != 0)
+            return launchFailed(c, boot, "Lab port unavailable", new IOException("outside lab range"));''')
+    replace(kernel,'return port >= 0 && port < 65535 ? port : PanelLink.PORT;',
+            'return port >= PanelLink.PORT && port < PanelLink.PORT + 34 && (port & 1) == 0 ? port : PanelLink.PORT;')
+    replace(kernel,'break;  // none: as before, and ikernel.log says that it cannot listen','return -1;')
+    replace(d/'kernel/display_link.h','"idroid-display"','"pad4pro-lab-display"')
+    replace(d/'app/jni/display.c','ASurfaceControl_create(view, "iDroid panel")',
+            'ASurfaceControl_create(view, "PadLab display")')
+    replace(d/'app/jni/display.c','ASurfaceControl_createFromWindow(window, "iDroid panel")',
+            'ASurfaceControl_createFromWindow(window, "PadLab display")')
+    # Guest audio must not change the user's Android media volume.
+    main = java/'MainActivity.java'
+    replace(main,'UpdateCheck.onLaunch(this);','// Never offer a different package as a Lab update.')
+    s = main.read_text()
+    a = s.index('    private void applyGuestVolume() {')
+    b = s.index('\n    }',a)
+    main.write_text(s[:a]+'    private void applyGuestVolume() {\n        // Lab leaves the host volume unchanged.'+s[b:])
+    # Reuse the app's existing once-per-second sampler. Counts are submissions, not FPS.
+    replace(java/'PanelView.java', '    void sampleFrames() {\n        synchronized (lock) {',
+            '''    void sampleFrames() {
+        synchronized (lock) {
+            if (mac) {
+                long size = DisplayLink.frameSize();
+                android.util.Log.i("PadLabFrames", "uptime=" + android.os.SystemClock.elapsedRealtime()
+                    + " direct=" + DisplayLink.frames() + " copied=" + linkFrames
+                    + " mode=" + (size >>> 32) + "x" + (size & 0xffffffffL));
+            }''')
+    replace(kernel, 'cmd.add("--panel");',
+            '''Log.i("PadLabFrames", "requested=" + geom[0] + "x" + geom[1] + "@" + geom[2]);
+            cmd.add("--panel");''')
+    apk = d/'scripts/build-apk.sh'
+    s = apk.read_text()
+    a = s.index('KS=build/debug.keystore')
+    b = s.index('ls -l "$O/idroid.apk"',a)
+    apk.write_text(s[:a]+'''"$BT/apksigner" sign --ks "$LAB_STORE" --ks-pass file:"$LAB_PASS" --out "$O/idroid.apk" "$O/aligned.apk"
+'''+s[b:])
+
+
+def signing():
+    KEYS.mkdir(parents=True,exist_ok=True)
+    store, pw = KEYS/'padlab.p12', KEYS/'padlab.pass'
+    if not store.exists() and not pw.exists():
+        with pw.open('x') as f:
+            f.write(secrets.token_urlsafe(36)+'\n')
+        sp.run(['keytool','-genkeypair','-keystore',store,'-storetype','PKCS12',
+                '-storepass:file',pw,'-alias','padlab','-keyalg','RSA','-keysize','3072',
+                '-validity','10000','-dname','CN=PadLab Local Development'],check=True)
+    if not all(p.is_file() and not p.is_symlink() and not p.stat().st_mode & 0o077 for p in (store,pw)):
+        raise RuntimeError('Check private signing material')
+    return dict(LAB_STORE=str(store),LAB_PASS=str(pw))
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    OUT.mkdir(exist_ok=True,parents=True)
+    with tempfile.TemporaryDirectory(dir=OUT) as temp:
+        d=Path(temp)
+        stage(d)
+        env=dict(os.environ, **signing(), VERSION_NAME='lab-'+sp.check_output(
+            ['git','describe','--always','--dirty'],cwd=ROOT,text=True).strip(),
+            VERSION_CODE=sp.check_output(['git','rev-list','--count','HEAD'],cwd=ROOT,text=True).strip())
+        sp.run(['scripts/build-apk.sh'],cwd=d,env=env,check=True)
+        apk=d/'build/apk/idroid.apk'
+        sp.run(['apksigner','verify',apk],check=True)
+        apk.replace(OUT/'PadLab.apk')

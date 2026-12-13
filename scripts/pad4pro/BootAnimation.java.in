@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package dev.pad4pro.lab;
+
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+
+final class BootAnimation {
+    static final float INTRO = 4.3f, WIDTH = 232, TOP = -100, BOTTOM = 100;
+    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path prompt = new Path();
+
+    BootAnimation() {
+        prompt.moveTo(-56, -39);
+        prompt.lineTo(-23, -13);
+        prompt.lineTo(-56, 13);
+        paint.setStrokeWidth(14);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeJoin(Paint.Join.ROUND);
+    }
+
+    void draw(Canvas c, float cx, float cy, float unit, float t) {
+        c.save();
+        c.translate(cx, cy);
+        c.scale(unit, unit);
+        paint.setColor(0xff56ddcb);
+        c.drawRoundRect(-106, -85, 106, 59, 14, 14, paint);
+        paint.setColor(0xffffffff);
+        c.drawLine(-50, 88, 50, 88, paint);
+        c.drawPath(prompt, paint);
+        paint.setAlpha(160 + (int)(95 * Math.cos(t * 5)));
+        c.drawLine(0, 10, 52, 10, paint);
+        c.restore();
+    }
+}
