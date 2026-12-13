@@ -56,7 +56,9 @@ def verify(apk, official):
             require(b'pad4pro-lab-display' in code and b'idroid-display' not in code,
                     'Display socket mismatch')
             if lib == 'libidroidpanel':
-                for method in ('setSurface','setFrameRate','setPanel','setAlpha','frameCount','frameSizeNative'):
+                require(b'PadLab display\x00' in code and b'PadLab display host\x00' in code and
+                        b'iDroid panel' not in code, 'Unexpected display layer names')
+                for method in ('setSurface','setFling','setFrameRate','setPanel','setAlpha','frameCount','frameSizeNative'):
                     require(('Java_dev_pad4pro_lab_DisplayLink_'+method).encode() in code, 'JNI mismatch')
         for lib in ['libgpuhost','libikernel','libfwprep','libreims_vgpu','libreims_vgpu_compile']:
             require(z.getinfo('lib/arm64-v8a/'+lib+'.so').file_size>0,lib)

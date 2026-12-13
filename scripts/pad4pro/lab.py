@@ -67,13 +67,14 @@ def stage(d):
             'return port >= PanelLink.PORT && port < PanelLink.PORT + 34 && (port & 1) == 0 ? port : PanelLink.PORT;')
     replace(kernel,'break;  // none: as before, and ikernel.log says that it cannot listen','return -1;')
     replace(d/'kernel/display_link.h','"idroid-display"','"pad4pro-lab-display"')
-    replace(d/'app/jni/display.c','ASurfaceControl_create(view, "iDroid panel")',
-            'ASurfaceControl_create(view, "PadLab display")')
-    replace(d/'app/jni/display.c','ASurfaceControl_createFromWindow(window, "iDroid panel")',
-            'ASurfaceControl_createFromWindow(window, "PadLab display")')
+    replace(d/'app/jni/display.c','ASurfaceControl_create(new_parent, "iDroid panel")',
+            'ASurfaceControl_create(new_parent, "PadLab display")')
+    replace(d/'app/jni/display.c','ASurfaceControl_createFromWindow(new_window, "iDroid panel host")',
+            'ASurfaceControl_createFromWindow(new_window, "PadLab display host")')
     # Guest audio must not change the user's Android media volume.
     main = java/'MainActivity.java'
-    replace(main,'UpdateCheck.onLaunch(this);','// Never offer a different package as a Lab update.')
+    for activity in (main, java/'SetupActivity.java'):
+        replace(activity, 'UpdateCheck.onLaunch(this);', '// Lab does not offer upstream packages.')
     s = main.read_text()
     a = s.index('    private void applyGuestVolume() {')
     b = s.index('\n    }',a)
