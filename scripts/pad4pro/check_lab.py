@@ -35,12 +35,12 @@ def verify_mac_audio(z):
             'Missing arm64 macOS audio plug-in')
 
 
-def verify(apk, official):
+def verify(apk, official, *, keys=KEYS):
     require("package: name='"+ORIG+"'" in output('aapt2','dump','badging',official),
             'Reference APK is not the installed package')
     cert = signer(apk)
     pub = sp.check_output(['keytool','-exportcert','-alias','padlab','-keystore',
-                           KEYS/'padlab.p12','-storepass:file',KEYS/'padlab.pass'])
+                           keys/'padlab.p12','-storepass:file',keys/'padlab.pass'])
     require(cert == hashlib.sha256(pub).hexdigest(), 'Not the dedicated signing key')
     require(cert != signer(official), 'Signer overlaps official version')
     if (ROOT/'build/apk/idroid.apk').is_file():
@@ -60,6 +60,7 @@ def verify(apk, official):
         require(z.testzip() is None, 'Corrupt APK')
         verify_mac_audio(z)
         dex = z.read('classes.dex')
+        require(b'Ldev/pad4pro/lab/BundleAssets;' in dex, 'Missing upstream bundle permission repair')
         require(ORIG.encode() not in dex and b'dev/idroid/panel' not in dex and
                 b'@dev.pad4pro.lab.gpu' in dex and b'dev.pad4pro.lab.logs' in dex,
                 'Stale application identity')

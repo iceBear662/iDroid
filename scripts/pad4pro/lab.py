@@ -28,7 +28,7 @@ def replace(path, old, new):
     path.write_text(s.replace(old, new))
 
 
-def stage(d):
+def stage(d, build_root=ROOT/'build'):
     shutil.copytree(ROOT/'app', d/'app')
     for src in ['kernel/display_link.h','tools/display-relay.c','scripts/build-apk.sh',
                 'scripts/build-fwprep.sh','LICENSE']:
@@ -38,7 +38,7 @@ def stage(d):
     (d/'tools/fwprep').symlink_to(ROOT/'tools/fwprep')
     (d/'build/android').mkdir(parents=True)
     for folder in ['gpu','camera','guest-dns','guest-installer','guest-audio','guest-audio-mac','android/ikernel']:
-        (d/'build'/folder).symlink_to(ROOT/'build'/folder)
+        (d/'build'/folder).symlink_to(build_root/folder)
     for p in (d/'app').rglob('*'):
         if p.suffix in ('.java','.xml','.c'):
             text = p.read_text().replace(ORIG,PKG).replace('dev_idroid_panel','dev_pad4pro_lab')
@@ -100,10 +100,11 @@ def stage(d):
 '''+s[b:])
 
 
-def signing():
-    KEYS.mkdir(parents=True,exist_ok=True)
-    store, pw = KEYS/'padlab.p12', KEYS/'padlab.pass'
-    if not store.exists() and not pw.exists():
+def signing(keys=KEYS, *, create=True):
+    if create:
+        keys.mkdir(parents=True,exist_ok=True)
+    store, pw = keys/'padlab.p12', keys/'padlab.pass'
+    if create and not store.exists() and not pw.exists():
         with pw.open('x') as f:
             f.write(secrets.token_urlsafe(36)+'\n')
         sp.run(['keytool','-genkeypair','-keystore',store,'-storetype','PKCS12',

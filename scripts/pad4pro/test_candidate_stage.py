@@ -43,3 +43,16 @@ class CandidateStageTest(unittest.TestCase):
             z.writestr(folder+'MacOS/iDroidAudio', b'bad')
             with self.assertRaises(ValueError):
                 verify_mac_audio(z)
+
+    def test_existing_signer_only(self):
+        missing = self.root/'missing-key'
+        with self.assertRaises(RuntimeError):
+            lab.signing(missing, create=False)
+        self.assertFalse(missing.exists())
+
+    def test_separate_build_root(self):
+        other = self.root/'other'
+        other.mkdir()
+        lab.stage(other, build_root=self.root/'compiled')
+        for item in ('android/ikernel','gpu','guest-audio-mac'):
+            self.assertEqual((other/'build'/item).readlink(), self.root/'compiled'/item)
