@@ -19,7 +19,13 @@ class CandidateStageTest(unittest.TestCase):
         self.assertIn('ASurfaceControl_create(new_parent, "PadLab display")', code)
         self.assertIn('ASurfaceControl_createFromWindow(new_window, "PadLab display host")', code)
         self.assertNotIn('iDroid panel', code)
-        self.assertIn('Java_dev_pad4pro_lab_DisplayLink_setFling', code)
+        import re
+        java = (self.java/'DisplayLink.java').read_text()
+        methods = set(re.findall(r'native (?:void|long|boolean) (\w+)\(', java))
+        self.assertEqual(methods, {'setSurface','setPacing','onScreenNative','setFrameRate',
+                                   'setPanel','setAlpha','frameCount','frameSizeNative'})
+        self.assertEqual(set(re.findall(r'Java_dev_pad4pro_lab_DisplayLink_(\w+)\(', code)), methods)
+        self.assertNotIn('Java_dev_idroid_panel_', code)
 
     def test_no_official_update_prompt(self):
         for path in self.java.glob('*.java'):
