@@ -181,7 +181,8 @@ void dispatch(ucontext_t* uc) {
 }
 
 void guest_crashed(int sig) {
-  logf("ikernel: guest process ends on signal %d", sig);
+  logf("ikernel: guest process ends on signal %d pid %d tid %d ticks %llu", sig, proc::self_pid(),
+       static_cast<int>(gettid()), (unsigned long long)commpage::absolute_time());
   proc::on_exit(proc::linux_signal_to_darwin(sig));
   signal(sig, SIG_DFL);
   raise(sig);  // the parent's wait sees the signal

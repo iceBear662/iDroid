@@ -908,7 +908,8 @@ void log_guest_frames(uint64_t fp) {
   // Frame-pointer walk through guest frames.
   for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
     uint64_t next = reinterpret_cast<uint64_t*>(fp)[0], ret = reinterpret_cast<uint64_t*>(fp)[1];
-    logf("  frame %2d %#llx", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull));
+    logf("  frame %2d %#llx pid %d tid %d", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull),
+         proc::self_pid(), static_cast<int>(gettid()));
     if (next <= fp) break;
     fp = next;
   }
@@ -981,7 +982,9 @@ void log_crash_messages() {
             read_guest_string(fields[f], text, sizeof text);
             read_guest_string(base + info.path_offset, path, sizeof path);
             const char* name = strrchr(path, '/');
-            if (text[0]) logf("  %s's %s: %s", name ? name + 1 : path, kNames[f], text);
+            if (text[0]) logf("  pid %d tid %d ticks %llu %s's %s: %s", proc::self_pid(),
+                              static_cast<int>(gettid()), (unsigned long long)commpage::absolute_time(),
+                              name ? name + 1 : path, kNames[f], text);
           }
         }
       }
@@ -1096,10 +1099,12 @@ bool probe_hit(ucontext_t* uc) {
 
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
+  const auto ticks = commpage::absolute_time();
   if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
-  logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
+  logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx tid %d ticks %llu", why,
        g_exe_path, proc::self_pid(), sig, si->si_code, (unsigned long long)m.pc, (unsigned long long)m.regs[30],
-       (unsigned long long)m.sp, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr));
+       (unsigned long long)m.sp, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr),
+       static_cast<int>(gettid()), (unsigned long long)ticks);
   for (int i = 0; i < 30; i += 4)
     logf("  x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx", i,
          (unsigned long long)m.regs[i], i + 1, (unsigned long long)m.regs[i + 1], i + 2,
