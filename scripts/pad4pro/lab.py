@@ -56,16 +56,9 @@ def stage(d, build_root=ROOT/'build'):
     begin = s.index('<activity\n            android:name=".InstallActivity"')
     end = s.index('</activity>',begin)+len('</activity>')
     manifest.write_text(s[:begin]+s[end:])
-    replace(java/'PanelLink.java','int PORT = 27042;', 'int PORT = 28142;')
+    # v0.9 serves the panel and audio over sockets in this app's private directory,
+    # so the old TCP port-range isolation is no longer needed.
     kernel = java/'Kernel.java'
-    replace(kernel,'if (override == null && port != PanelLink.PORT)', 'if (override == null)')
-    replace(kernel,'int port = override != null ? override : freePorts();',
-            '''int port = override != null ? override : freePorts();
-        if (port < PanelLink.PORT || port >= PanelLink.PORT + 34 || (port & 1) != 0)
-            return launchFailed(c, boot, "Lab port unavailable", new IOException("outside lab range"));''')
-    replace(kernel,'return port >= 0 && port < 65535 ? port : PanelLink.PORT;',
-            'return port >= PanelLink.PORT && port < PanelLink.PORT + 34 && (port & 1) == 0 ? port : PanelLink.PORT;')
-    replace(kernel,'break;  // none: as before, and ikernel.log says that it cannot listen','return -1;')
     replace(d/'kernel/display_link.h','"idroid-display"','"pad4pro-lab-display"')
     replace(d/'app/jni/display.c','ASurfaceControl_create(new_parent, "iDroid panel")',
             'ASurfaceControl_create(new_parent, "PadLab display")')
@@ -80,15 +73,19 @@ def stage(d, build_root=ROOT/'build'):
     b = s.index('\n    }',a)
     main.write_text(s[:a]+'    private void applyGuestVolume() {\n        // Lab leaves the host volume unchanged.'+s[b:])
     # Reuse the app's existing once-per-second sampler. Counts are submissions, not FPS.
-    replace(java/'PanelView.java', '    void sampleFrames() {\n        synchronized (lock) {',
-            '''    void sampleFrames() {
-        synchronized (lock) {
+    replace(java/'PanelView.java',
+            '''                stats.sample(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames() + linkFrames - linkBaseline,
+                        externalHolder == null ? hz : 0);
+''',
+            '''                stats.sample(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames() + linkFrames - linkBaseline,
+                        externalHolder == null ? hz : 0);
             if (mac) {
                 long size = DisplayLink.frameSize();
                 android.util.Log.i("PadLabFrames", "uptime=" + android.os.SystemClock.elapsedRealtime()
                     + " direct=" + DisplayLink.frames() + " copied=" + linkFrames
                     + " mode=" + (size >>> 32) + "x" + (size & 0xffffffffL));
-            }''')
+            }
+''')
     replace(kernel, 'cmd.add("--panel");',
             '''Log.i("PadLabFrames", "requested=" + geom[0] + "x" + geom[1] + "@" + geom[2]);
             cmd.add("--panel");''')

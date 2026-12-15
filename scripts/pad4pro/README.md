@@ -15,13 +15,13 @@ python3 -m unittest discover -s scripts/pad4pro
 
 环境中的 work/pad/sign/official.apk 是本机用 ADB 只读取得的已安装官方 APK，用作包名和证书对照。首次构建创建本地专用 RSA 3072 位密钥。密钥和随机口令仅保存在 Git 忽略的 work/pad/sign，权限 0600。保留这两个文件以沿用相同签名，不要提交或分享。构建输出 build/pad4pro/PadLab.apk。lab.py 使用临时副本处理品牌、清单、快捷方式、Java、JNI 和显示中继。修改前核对上游代码片段，预期不符中止。官方工作树保持原样。
 
-| 项目 | 官方 0.6 | 实验版 |
+| 项目 | 官方 0.9 | 实验版 |
 |---|---|---|
 | 包和 Java | dev.idroid.panel | dev.pad4pro.lab |
 | 日志 provider、任务 | 官方包名加 .logs 或 .settings | 新包名加同一后缀 |
 | 图形与探测 | @dev.idroid.panel.gpu 和 -probe | @dev.pad4pro.lab.gpu 和 -probe |
 | 显示通道 | idroid-display | pad4pro-lab-display |
-| 面板和音频 | 27042–27075 | 28142–28175，始终传 --panel-port |
+| 面板和音频 | 应用私有目录的 Unix socket | 同一机制（无 TCP 端口） |
 | guest 私有目录 | 官方 UID 的 files/mac | 独立 UID 的 files/mac |
 
 保留内核的原始交换逻辑。实验版不注册 IPA 分享入口、不自动推荐官方升级、不让 guest 改动宿主媒体音量。Android 权限和用户数据不继承。原版 Kernel.killAll 按自身 UID 过滤，实验版在安装后再次核对 UID。安装共存与同时运行是两个问题。两个系统并发的内存压力和音频焦点会使基准失真，测试前应先由用户保存官方会话。

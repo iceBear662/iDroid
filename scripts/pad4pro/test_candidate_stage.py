@@ -23,7 +23,8 @@ class CandidateStageTest(unittest.TestCase):
         java = (self.java/'DisplayLink.java').read_text()
         methods = set(re.findall(r'native (?:void|long|boolean) (\w+)\(', java))
         self.assertEqual(methods, {'setSurface','setPacing','onScreenNative','setFrameRate',
-                                   'setPanel','setAlpha','frameCount','frameSizeNative'})
+                                   'setPanel','setAlpha','frameCount','frameSizeNative',
+                                   'listeningNative','setCursorImage','setCursorPos'})
         self.assertEqual(set(re.findall(r'Java_dev_pad4pro_lab_DisplayLink_(\w+)\(', code)), methods)
         self.assertNotIn('Java_dev_idroid_panel_', code)
 
