@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package dev.pad4pro.lab;
+
+/**
+ * Maps Unicode text to the macOS Unicode Hex Input source (Option + four hex digits per
+ * UTF-16 code unit). Kept free of Android imports so the mapping can be reviewed and tested.
+ */
+final class MacUnicodeHex {
+    private MacUnicodeHex() { }
+
+    /** USB HID Keyboard/Keypad usage for an unshifted hexadecimal digit. */
+    static int hexUsage(int digit) {
+        if (digit < 0 || digit > 15) throw new IllegalArgumentException("hex digit");
+        if (digit < 10) return digit == 0 ? 0x27 : 0x1E + digit - 1;
+        return 0x04 + digit - 10;
+    }
+
+    /** The UTF-16 code units Unicode Hex Input expects for a Unicode code point. */
+    static int[] utf16Units(int codePoint) {
+        if (codePoint < 0 || codePoint > 0x10FFFF)
+            throw new IllegalArgumentException("Unicode code point");
+        if (codePoint <= 0xFFFF) return new int[]{codePoint};
+        int value = codePoint - 0x10000;
+        return new int[]{0xD800 + (value >> 10), 0xDC00 + (value & 0x3FF)};
+    }
+}

@@ -32,6 +32,17 @@ class CandidateStageTest(unittest.TestCase):
         for path in self.java.glob('*.java'):
             self.assertNotIn('UpdateCheck.onLaunch(', path.read_text(), path.name)
 
+    def test_macos_unicode_ime(self):
+        mac = (self.java/'MacControls.java').read_text()
+        self.assertNotIn('TYPE_TEXT_VARIATION_VISIBLE_PASSWORD', mac)
+        self.assertIn('TYPE_TEXT_VARIATION_NORMAL', mac)
+        self.assertIn('Character.codePointAt(text, i)', mac)
+        self.assertIn('MacUnicodeHex.utf16Units(codePoint)', mac)
+        helper = (self.java/'MacUnicodeHex.java').read_text()
+        self.assertIn('package dev.pad4pro.lab;', helper)
+        self.assertIn('0xD800', helper)
+        self.assertIn('0x27', helper)
+
     def test_macos_audio(self):
         from check_lab import verify_mac_audio
         from io import BytesIO
