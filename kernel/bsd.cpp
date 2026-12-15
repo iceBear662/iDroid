@@ -589,13 +589,18 @@ Sys do_fcntl(const uint64_t* a) {
   uint64_t arg = a[2];
   switch (cmd) {
     case 0: return duplicated(fd, fcntl(fd, F_DUPFD, static_cast<int>(arg)));
-    case 67: return duplicated(fd, fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+    case 67: {
+      int to = fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg));
+      if (to >= 0) proc::mark_exec_pipe(to);
+      return duplicated(fd, to);
+    }
     case 1: {
       int flags = fcntl(fd, F_GETFD);
       return flags < 0 ? host(flags) : Sys::ok(flags | necp_clofork(fd));
     }
     case 2: {
       int r = fcntl(fd, F_SETFD, static_cast<int>(arg));
+      if (!r && (arg & FD_CLOEXEC)) proc::mark_exec_pipe(fd);
       if (!r) necp_clofork(fd, static_cast<int>(arg & 2));
       return host(r);
     }
@@ -1579,6 +1584,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         new_flags = a[5] ? (*gp<int>(a[5]) & FD_CLOEXEC) : 0;
       }
       if (new_flags != old_flags && fcntl(fd, F_SETFD, new_flags) < 0) return Sys::fail(d::err(errno));
+      if (new_flags & FD_CLOEXEC) proc::mark_exec_pipe(fd);
       if (a[5]) *gp<int>(a[5]) = old_flags;
       return Sys::ok();
     }
@@ -1621,6 +1627,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       Sys r = duplicated(from, dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0),
                          flags & d::O_CLOFORK_);
+      if (!r.err && (flags & d::O_CLOEXEC_)) proc::mark_exec_pipe(to);
       net_lo_closed(lo);
       return r;
     }
@@ -1824,8 +1831,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
         case 0x4004667fu:  // FIONREAD
           return host(ioctl(static_cast<int>(a[0]), 0x541B, gp<void>(a[2])));
-        case 0x20006601u:  // FIOCLEX
-          return host(fcntl(static_cast<int>(a[0]), F_SETFD, FD_CLOEXEC));
+        case 0x20006601u: {  // FIOCLEX
+          int fd = static_cast<int>(a[0]);
+          int r = fcntl(fd, F_SETFD, FD_CLOEXEC);
+          if (!r) proc::mark_exec_pipe(fd);
+          return host(r);
+        }
         case 0x20006602u:  // FIONCLEX
           return host(fcntl(static_cast<int>(a[0]), F_SETFD, 0));
         case 0x40046501u:  // SIOCGKEVID: the id of the last event
