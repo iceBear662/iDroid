@@ -35,6 +35,7 @@ class CandidateStageTest(unittest.TestCase):
     def test_macos_unicode_ime(self):
         mac = (self.java/'MacControls.java').read_text()
         self.assertNotIn('TYPE_TEXT_VARIATION_VISIBLE_PASSWORD', mac)
+        self.assertNotIn('TYPE_TEXT_FLAG_NO_SUGGESTIONS', mac)
         self.assertIn('TYPE_TEXT_VARIATION_NORMAL', mac)
         self.assertIn('Character.codePointAt(text, i)', mac)
         self.assertIn('MacUnicodeHex.utf16Units(codePoint)', mac)

@@ -90,11 +90,14 @@ def stage(d, build_root=ROOT/'build'):
     replace(kernel, 'cmd.add("--panel");',
             '''Log.i("PadLabFrames", "requested=" + geom[0] + "x" + geom[1] + "@" + geom[2]);
             cmd.add("--panel");''')
-    # ColorOS forces its secure keyboard for VISIBLE_PASSWORD. Keep the hidden sink a normal
-    # text field so the user's Android IME (including its Chinese candidates) can open.
+    # ColorOS forces its secure keyboard for VISIBLE_PASSWORD, and NO_SUGGESTIONS makes
+    # suggestion-driven IME languages such as Chinese unavailable. Use an ordinary text field.
     replace(java/'MacControls.java',
-            'InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD',
-            'InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_NORMAL')
+            '''            outAttrs.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+''',
+            '''            outAttrs.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_NORMAL;
+''')
     # Forward non-ASCII IME commits through macOS Unicode Hex Input, which the guest selects.
     replace(java/'MacControls.java',
             '''    private void typeText(CharSequence text) {
