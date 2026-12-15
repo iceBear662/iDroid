@@ -26,7 +26,7 @@ python3 -m unittest discover -s scripts/pad4pro
 
 ## Android 键盘输入（实验）
 
-Lab staging 把 `MacControls` 的 `InputSink` 从 `VISIBLE_PASSWORD` 改为普通文本类型并移除 `NO_SUGGESTIONS`，避免 ColorOS 把字段识别为密码而强制切到 OPlus 安全键盘，同时保留依赖候选建议的中文输入法；ASCII 仍走 HID 键盘。非 ASCII 字符改为通过 macOS Unicode Hex Input 注入（按住 Option 输入 UTF-16 代码单元的十六进制），因此 guest 必须启用并选中 `com.apple.keylayout.UnicodeHexInput`；否则非 ASCII 会变成错误的 Option 组合。可在 guest 内用 helper 的第二个参数设置，例如 `padlab-pinyin status com.apple.keylayout.UnicodeHexInput`、`padlab-pinyin enable com.apple.keylayout.UnicodeHexInput`，结束后 `padlab-pinyin restore com.apple.keylayout.UnicodeHexInput`；不传第二个参数时仍操作原来的 SCIM 目标。该路径尚未完成设备验证。
+Lab staging 把 `MacControls` 的 `InputSink` 从 `VISIBLE_PASSWORD` 改为普通文本类型并移除 `NO_SUGGESTIONS`，避免 ColorOS 把字段识别为密码而强制切到 OPlus 安全键盘，同时保留依赖候选建议的中文输入法；ASCII 仍走 HID 键盘。非 ASCII 字符改为通过 macOS Unicode Hex Input 注入（按住 Option 输入 UTF-16 代码单元的十六进制），因此 guest 必须启用并选中 `com.apple.keylayout.UnicodeHexInput`；否则非 ASCII 会变成错误的 Option 组合。可在 guest 内用 helper 的第二个参数设置，例如 `padlab-pinyin status com.apple.keylayout.UnicodeHexInput`、`padlab-pinyin enable com.apple.keylayout.UnicodeHexInput`，结束后 `padlab-pinyin restore com.apple.keylayout.UnicodeHexInput`；不传第二个参数时仍操作原来的 SCIM 目标。2026-12-15 在 OPD2409 的 Lab 测试构建（versionCode 549、`lab-v0.9-ime-test`）上验证：Sogou 中文键盘正常启用；guest 选中 Unicode Hex Input 后，Sogou 候选「你好」实际进入 guest Terminal，ASCII 输入也可用。该测试构建合并了官方 v0.9 release APK 的可选组件；新分支尚未成为正式候选，设备测试后保留了测试包与 UnicodeHexInput 选中状态。详见管理仓库 `reports/alignment-v0.9-android-ime-2026-12-15.md`。
 
 保留内核的原始交换逻辑。实验版不注册 IPA 分享入口、不自动推荐官方升级、不让 guest 改动宿主媒体音量。Android 权限和用户数据不继承。原版 Kernel.killAll 按自身 UID 过滤，实验版在安装后再次核对 UID。安装共存与同时运行是两个问题。两个系统并发的内存压力和音频焦点会使基准失真，测试前应先由用户保存官方会话。
 
