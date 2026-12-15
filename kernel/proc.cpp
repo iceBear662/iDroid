@@ -431,6 +431,39 @@ bool read_shebang(const char* guest_path, std::vector<std::string>* words) {
 }
 }  // namespace
 
+// A guest exec replaces mappings in place: Linux never gets an execve on which
+// to close the child's copy of a parent's exec notification pipe. Do not sweep
+// host O_CLOEXEC descriptors (the log, event watches and internal pipes).
+// Fork copies this table. Check both inode and current flags to tolerate close,
+// fd reuse and a later F_SETFD or spawn inherit action clearing the flag.
+static std::atomic<ino_t> exec_pipes[fileport::kOpenFiles]{};
+static std::atomic<int> exec_pipe_end{0};
+
+void mark_exec_pipe(int fd) {
+  if (fd < 0 || fd >= static_cast<int>(fileport::kOpenFiles) || fd == kLogFd) return;
+  struct stat st{};
+  if (fstat(fd, &st) != 0 || !S_ISFIFO(st.st_mode)) return;
+  exec_pipes[fd].store(st.st_ino);
+  int end = exec_pipe_end.load();
+  while (end <= fd && !exec_pipe_end.compare_exchange_weak(end, fd + 1)) {}
+}
+
+static void close_exec_pipes() {
+  const int end = exec_pipe_end.exchange(0);
+  for (int fd = 0; fd < end; ++fd) {
+    const ino_t ino = exec_pipes[fd].load();
+    if (!ino) continue;
+    exec_pipes[fd].store(0);
+    const int flags = fcntl(fd, F_GETFD);
+    struct stat st{};
+    if (flags < 0 || !(flags & FD_CLOEXEC) || fstat(fd, &st) != 0 ||
+        !S_ISFIFO(st.st_mode) || st.st_ino != ino) continue;
+    if (kevent::fd_closed(fd) != 0) continue;
+    trap::net_fd_closed(fd);
+    close(fd);
+  }
+}
+
 void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
   // Copy everything that may live in the old image first.
   char path_buf[1024];
@@ -472,6 +505,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     snprintf(path_buf, sizeof path_buf, "%s", shebang[0].c_str());
   }
 
+  close_exec_pipes();
   snprintf(g_exe_path, 1024, "%s", path_buf);
   ipc::set_reclaim_buffer(0, 0);
   snprintf(self().path, sizeof self().path, "%s", path_buf);

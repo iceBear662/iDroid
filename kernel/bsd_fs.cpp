@@ -1290,6 +1290,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
                    ((flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0);
       int fds[2];
       if (pipe2(fds, lflags) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      if (lflags & O_CLOEXEC) {
+        proc::mark_exec_pipe(fds[0]);
+        proc::mark_exec_pipe(fds[1]);
+      }
       *out = Sys::ok(static_cast<uint64_t>(fds[0]), static_cast<uint64_t>(fds[1]));
       return true;
     }
