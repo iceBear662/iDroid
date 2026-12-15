@@ -37,7 +37,7 @@ def stage(d, build_root=ROOT/'build'):
         shutil.copy2(ROOT/src,p)
     (d/'tools/fwprep').symlink_to(ROOT/'tools/fwprep')
     (d/'build/android').mkdir(parents=True)
-    for folder in ['gpu','camera','guest-dns','guest-installer','guest-audio','guest-audio-mac','android/ikernel']:
+    for folder in ['gpu','camera','guest-dns','guest-installer','guest-location','guest-audio','guest-audio-mac','android/ikernel']:
         (d/'build'/folder).symlink_to(build_root/folder)
     for p in (d/'app').rglob('*'):
         if p.suffix in ('.java','.xml','.c'):

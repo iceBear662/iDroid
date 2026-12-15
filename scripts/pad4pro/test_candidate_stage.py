@@ -72,5 +72,5 @@ class CandidateStageTest(unittest.TestCase):
         other = self.root/'other'
         other.mkdir()
         lab.stage(other, build_root=self.root/'compiled')
-        for item in ('android/ikernel','gpu','guest-audio-mac'):
+        for item in ('android/ikernel','gpu','guest-audio-mac','guest-location'):
             self.assertEqual((other/'build'/item).readlink(), self.root/'compiled'/item)
