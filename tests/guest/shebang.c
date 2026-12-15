@@ -4,6 +4,10 @@
 // from the first line as arguments, a '#' comment ignored, and the original
 // arguments after the script path. XNU does one shell activation; a line without
 // a terminating newline is not a valid shell image.
+//
+// The mandatory cases use this test executable as the interpreter, so they do
+// not need /bin/sh or /bin/echo. Those real utilities are exercised only when
+// the guest provides them.
 #include <fcntl.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
@@ -27,7 +31,7 @@ static int wait_child(pid_t child, int* status) {
   return waitpid(child, status, 0) == child;
 }
 
-static int basic(const char* dir) {
+static int optional_shell(const char* dir) {
   char script[512], output[512], got[32] = {};
   snprintf(script, sizeof script, "%s/run", dir);
   snprintf(output, sizeof output, "%s/out", dir);
@@ -48,7 +52,7 @@ static int basic(const char* dir) {
   return bad;
 }
 
-static int arguments(const char* dir) {
+static int optional_echo(const char* dir) {
   char script[512], expected[1024] = {};
   snprintf(script, sizeof script, "%s/args", dir);
   if (make_file(script, "#!/bin/echo ONE TWO # ignored", 0755) != 0) return 1;
@@ -65,7 +69,10 @@ static int arguments(const char* dir) {
     _exit(127);
   }
   close(fds[1]);
-  if (child < 0) { close(fds[0]); return 1; }
+  if (child < 0) {
+    close(fds[0]);
+    return 1;
+  }
   char got[1024] = {};
   size_t used = 0;
   for (;;) {
@@ -93,87 +100,111 @@ static int self_path(char* out, size_t cap) {
   return 0;
 }
 
-static int self_arguments(const char* dir, const char* self) {
-  char script[PATH_MAX + 64], line[PATH_MAX + 32];
-  snprintf(script, sizeof script, "%s/self", dir);
-  snprintf(line, sizeof line, "#!%s ONE TWO\n", self);
-  if (make_file(script, line, 0755) != 0) return 1;
-
-  int fds[2];
-  if (pipe(fds) != 0) return 1;
+// Runs script with this executable as its interpreter. The marker makes the
+// child print its received argv instead of running the tests again. Returns -1
+// when the fork, file or wait itself failed; otherwise returns the child status.
+static int run_self_script(const char* script, const char* content, char* got, size_t cap) {
+  if (make_file(script, content, 0755) != 0) return -1;
+  int fds[2] = {-1, -1};
+  if (got && pipe(fds) != 0) {
+    unlink(script);
+    return -1;
+  }
+  fflush(stdout);
   pid_t child = fork();
   if (child == 0) {
-    close(fds[0]);
-    if (dup2(fds[1], 1) < 0) _exit(127);
-    close(fds[1]);
+    if (got) {
+      close(fds[0]);
+      if (dup2(fds[1], 1) < 0) _exit(127);
+      close(fds[1]);
+    }
     setenv("IDROID_SHEBANG_SELF", "1", 1);
     char* args[] = {"CALLER", "USER1", (char*)0};
     execv(script, args);
     _exit(127);
   }
-  close(fds[1]);
   if (child < 0) {
+    if (got) {
+      close(fds[0]);
+      close(fds[1]);
+    }
+    unlink(script);
+    return -1;
+  }
+  if (got) {
+    close(fds[1]);
+    size_t used = 0;
+    for (;;) {
+      ssize_t n = read(fds[0], got + used, cap - 1 - used);
+      if (n <= 0) break;
+      used += (size_t)n;
+      if (used == cap - 1) break;
+    }
+    got[used] = 0;
     close(fds[0]);
+  }
+  int status = 0;
+  pid_t waited = waitpid(child, &status, 0);
+  unlink(script);
+  return waited == child ? status : -1;
+}
+
+static int self_case(const char* dir, const char* self, const char* name,
+                     const char* tail, const char* const* words, int nwords) {
+  char script[PATH_MAX + 64], line[PATH_MAX + 256], expected[8192], got[8192] = {};
+  snprintf(script, sizeof script, "%s/%s", dir, name);
+  if (tail && *tail)
+    snprintf(line, sizeof line, "#!%s %s\n", self, tail);
+  else
+    snprintf(line, sizeof line, "#!%s\n", self);
+
+  int status = run_self_script(script, line, got, sizeof got);
+  if (status == -1) {
+    printf("shebang %s: setup failed\n", name);
     return 1;
   }
+  int bad = !(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 
-  char got[4096] = {};
-  size_t used = 0;
-  for (;;) {
-    ssize_t n = read(fds[0], got + used, sizeof got - 1 - used);
-    if (n <= 0) break;
-    used += (size_t)n;
-    if (used == sizeof got - 1) break;
-  }
-  close(fds[0]);
-  int status = 0;
-  int bad = !wait_child(child, &status) || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
-  char expected[4096];
-  snprintf(expected, sizeof expected,
-           "argc=5\nargv[0]=<%s>\nargv[1]=<ONE>\nargv[2]=<TWO>\nargv[3]=<%s>\nargv[4]=<USER1>\n",
-           self, script);
+  int off = 0;
+  off += snprintf(expected + off, sizeof expected - off, "argc=%d\n", nwords + 3);
+  off += snprintf(expected + off, sizeof expected - off, "argv[0]=<%s>\n", self);
+  for (int i = 0; i < nwords; ++i)
+    off += snprintf(expected + off, sizeof expected - off, "argv[%d]=<%s>\n", i + 1, words[i]);
+  off += snprintf(expected + off, sizeof expected - off, "argv[%d]=<%s>\n", nwords + 1, script);
+  snprintf(expected + off, sizeof expected - off, "argv[%d]=<USER1>\n", nwords + 2);
   if (strcmp(got, expected) != 0) {
-    printf("self shebang argv: got '%s'\n", got);
+    printf("shebang %s argv: got '%s'\n", name, got);
     bad = 1;
   }
-  unlink(script);
   return bad;
 }
 
-static int no_newline(const char* dir) {
-  char script[512];
-  snprintf(script, sizeof script, "%s/nonewline", dir);
-  if (make_file(script, "#!/bin/echo NOT_A_SHELL_IMAGE", 0755) != 0) return 1;
-  pid_t child = fork();
-  if (child == 0) {
-    execl(script, script, (char*)0);
-    _exit(127);
+static int self_no_newline(const char* dir, const char* self) {
+  char script[PATH_MAX + 64], line[PATH_MAX + 64];
+  snprintf(script, sizeof script, "%s/no-newline", dir);
+  snprintf(line, sizeof line, "#!%s NOT_A_SHELL_IMAGE", self);
+  int status = run_self_script(script, line, NULL, 0);
+  if (status == -1) {
+    printf("shebang no-newline: setup failed\n");
+    return 1;
   }
-  int status = 0;
-  int bad = child < 0 || !wait_child(child, &status) ||
-            !WIFEXITED(status) || WEXITSTATUS(status) == 0;
-  unlink(script);
-  return bad;
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-static int nested(const char* dir) {
-  char inner[512], outer[512], line[1024];
+static int self_nested(const char* dir, const char* self) {
+  char inner[PATH_MAX + 64], outer[PATH_MAX + 64], line[PATH_MAX + 128];
   snprintf(inner, sizeof inner, "%s/inner", dir);
   snprintf(outer, sizeof outer, "%s/outer", dir);
-  if (make_file(inner, "#!/bin/echo INNER\n", 0755) != 0) return 1;
+  snprintf(line, sizeof line, "#!%s INNER\n", self);
+  if (make_file(inner, line, 0755) != 0) return 1;
   snprintf(line, sizeof line, "#!%s OUTER\n", inner);
-  if (make_file(outer, line, 0755) != 0) return 1;
-  pid_t child = fork();
-  if (child == 0) {
-    execl(outer, outer, "ARG", (char*)0);
-    _exit(127);
-  }
-  int status = 0;
-  int bad = child < 0 || !wait_child(child, &status) ||
-            !WIFEXITED(status) || WEXITSTATUS(status) == 0;
-  unlink(outer);
+  int status = run_self_script(outer, line, NULL, 0);
   unlink(inner);
-  return bad;
+  if (status == -1) {
+    printf("shebang nested: setup failed\n");
+    return 1;
+  }
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 int main(int argc, char** argv) {
@@ -183,7 +214,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   setvbuf(stdout, NULL, _IONBF, 0);
-  char dir[] = "/private/tmp/idroid-shebang.XXXXXX";
+  char dir[] = "/tmp/idroid-shebang.XXXXXX";
   if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
   char self[PATH_MAX];
   if (self_path(self, sizeof self) != 0) {
@@ -191,7 +222,17 @@ int main(int argc, char** argv) {
     rmdir(dir);
     return 1;
   }
-  int bad = basic(dir) | arguments(dir) | self_arguments(dir, self) | no_newline(dir) | nested(dir);
+
+  const char* words[] = {"ONE", "TWO"};
+  int bad = self_case(dir, self, "basic", "", NULL, 0);
+  bad |= self_case(dir, self, "args", "ONE TWO", words, 2);
+  bad |= self_case(dir, self, "hash", "ONE TWO # ignored", words, 2);
+  bad |= self_no_newline(dir, self);
+  bad |= self_nested(dir, self);
+
+  if (access("/bin/sh", X_OK) == 0) bad |= optional_shell(dir);
+  if (access("/bin/echo", X_OK) == 0) bad |= optional_echo(dir);
+
   printf("shebang: %s\n", bad ? "failed" : "ok");
   puts(bad ? "FAILED" : "done");
   rmdir(dir);
