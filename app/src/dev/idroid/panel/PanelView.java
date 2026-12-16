@@ -138,6 +138,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final long WATCH_READY_MS = 45_000;
     /** macOS fades in as soon as WindowServer draws its first frame, or after this fallback. */
     private static final long MAC_READY_MS = 12_000;
+    /** The macOS menu bar's height as a fraction of the guest panel. */
+    private static final float MAC_MENU_BAR_HEIGHT = 0.02f;
     private final long readyAtLatest;
     /**
      * After iOS's word: frames that stop for QUIET_MS have taken the Apple logo away; ones that
@@ -242,6 +244,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean mouseHasLast;
     private float mouseLastX, mouseLastY;
     private int mouseButtons;
+    private boolean menuBarPointerDown;
+    private float menuBarX, menuBarY;
     private boolean mouseSplashPress;  // a press the splash took: none of it goes to the desktop
     private volatile boolean naturalScroll;
     /**
@@ -783,6 +787,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** Cancel contacts in the mode in which they began. Leave an independent mouse drag alone. */
     private void cancelContacts(long now) {
         endFling();
+        endMenuBarPointer(now);
         if (link == null) return;
         for (int f = 0; f < MAX_FINGERS; f++) {
             if (pointerOfFinger[f] < 0) continue;  // free, or the back gesture's own
@@ -810,6 +815,55 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             mouseButtons = 0;
             link.pointer(now, 0, 0, 0f, 0f);
         }
+    }
+
+    /**
+     * The macOS system menu bar ignores the digitizer's direct touch, while normal
+     * windows and an already-open menu accept it. A gesture that begins in the
+     * menu bar therefore takes the absolute-pointer path used by a mouse: move
+     * the cursor to the title, press, drag and release. Only this small top strip
+     * changes; other native touch input keeps its normal digitizer path.
+     */
+    private boolean menuBarPointer(MotionEvent e) {
+        if (!mac || link == null || relativeTouch) return false;
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            if (e.getPointerCount() != 1) return false;
+            float[] pt = new float[2];
+            if (!mapToPanel(e.getX(), e.getY(), pt) || pt[1] >= MAC_MENU_BAR_HEIGHT) return false;
+            menuBarPointerDown = true;
+            menuBarX = pt[0];
+            menuBarY = pt[1];
+            // Put the cursor on the title first; a press at the old cursor would
+            // open whatever is under it instead of this menu bar item.
+            link.pointer(timeOf(e), 0, PanelLink.POINTER_ABSOLUTE, menuBarX, menuBarY);
+            link.pointer(timeOf(e), 1, PanelLink.POINTER_ABSOLUTE, menuBarX, menuBarY);
+            return true;
+        }
+        if (!menuBarPointerDown) return false;
+        switch (action) {
+            case MotionEvent.ACTION_MOVE: {
+                float[] pt = new float[2];
+                if (mapToPanel(e.getX(), e.getY(), pt)) {
+                    menuBarX = pt[0];
+                    menuBarY = pt[1];
+                    link.pointer(timeOf(e), 1, PanelLink.POINTER_ABSOLUTE, menuBarX, menuBarY);
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                endMenuBarPointer(timeOf(e));
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    private void endMenuBarPointer(long nanos) {
+        if (!menuBarPointerDown) return;
+        menuBarPointerDown = false;
+        if (link != null) link.pointer(nanos, 0, PanelLink.POINTER_ABSOLUTE, menuBarX, menuBarY);
     }
 
     static final class PerformanceSnapshot {
@@ -2151,6 +2205,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             return true;
         }
+        if (menuBarPointer(e)) return true;
         if (zoomButton != null && zoomTouch(e)) return true;
         trackScroll(e);
         switch (action) {
