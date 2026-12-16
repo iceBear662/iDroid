@@ -2,8 +2,10 @@
 
 // proc_terminate(): launchd ends a job through proc_info(PROC_INFO_CALL_TERMINATE), which
 // must send its chosen signal and return that signal. The child must end by that signal;
-// self-termination and terminating init must fail with EPERM. XNU's signal permission also
-// lets a non-root sender signal a real/effective-UID match but not a UID root target.
+// self-termination and terminating init must fail. The standalone guest suite has no PID 1
+// (its program is PID 100), so it expects ESRCH; where kill(1, 0) shows that PID 1 exists,
+// it expects EPERM. XNU's signal permission also lets a non-root sender signal a
+// real/effective-UID match but not a root-UID target.
 #include <errno.h>
 #include <signal.h>
 #include <stdint.h>
@@ -63,9 +65,18 @@ int main(void) {
   bad |= !(self == -1 && errno == EPERM);
 
   errno = 0;
+  int init_probe = kill(1, 0);
+  int init_probe_errno = errno;
+  errno = 0;
   int init = __proc_info(7, 1, 0, 0, NULL, 0);
-  printf("terminate init: %d (errno %d)\n", init, errno);
-  bad |= !(init == -1 && errno == EPERM);
+  int init_errno = errno;
+  printf("terminate init: %d (errno %d), kill(1, 0): %d (errno %d)\n", init, init_errno,
+         init_probe, init_probe_errno);
+  if (init_probe == 0 || init_probe_errno != ESRCH) {
+    bad |= !(init == -1 && init_errno == EPERM);
+  } else {
+    bad |= !(init == -1 && init_errno == ESRCH);
+  }
 
   if (geteuid() == 0) {
     int hold[2];
