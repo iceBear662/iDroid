@@ -422,18 +422,28 @@ final class WifiLink {
             WifiInfo priv = HostPrivilege.getPrivilegedConnectionInfo();
             if (priv != null) return priv;
         }
+        WifiInfo fromCaps = null;
         if (Build.VERSION.SDK_INT >= 29 && caps != null) {
             TransportInfo ti = caps.getTransportInfo();
-            if (ti instanceof WifiInfo) return (WifiInfo) ti;
+            if (ti instanceof WifiInfo) fromCaps = (WifiInfo) ti;
+        }
+        // A callback registered before location permission was granted keeps a redacted
+        // WifiInfo in its capabilities. Query WifiManager live so a later grant plus
+        // WifiLink.refresh() can still report the real SSID.
+        if (fromCaps != null) {
+            String ssid = fromCaps.getSSID();
+            if (ssid != null && !ssid.isEmpty() && !"<unknown ssid>".equals(ssid))
+                return fromCaps;
         }
         WifiManager wm = app.getSystemService(WifiManager.class);
         if (wm != null) {
             try {
-                return wm.getConnectionInfo();
+                WifiInfo fresh = wm.getConnectionInfo();
+                if (fresh != null) return fresh;
             } catch (SecurityException ignored) {
             }
         }
-        return null;
+        return fromCaps;
     }
 
     private static byte mapSecurityType(WifiInfo info) {
