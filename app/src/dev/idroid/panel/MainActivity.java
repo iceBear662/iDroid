@@ -303,7 +303,7 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         visible = self;
-        if (!Device.current(this).ios()) WifiLink.stop();
+        if (!Device.current(this).wifiBridge()) WifiLink.stop();
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
             WifiLink.stop();
             startActivity(new android.content.Intent(this, SetupActivity.class));
