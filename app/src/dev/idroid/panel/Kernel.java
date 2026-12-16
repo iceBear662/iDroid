@@ -84,7 +84,7 @@ final class Kernel {
     private static State boot(Context c, boolean safe) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
         if (process != null && process.isAlive()) {
-            if (Device.current(c).ios()) WifiLink.start(c);
+            if (Device.current(c).wifiBridge()) WifiLink.start(c);
             return State.RUNNING;
         }
         gpuRequired = false;
@@ -105,6 +105,8 @@ final class Kernel {
                 }
                 WifiLink.start(c);
                 watchReattached(c.getApplicationContext(), reattachBoot);
+            } else if (current == Device.MAC) {
+                WifiLink.start(c);
             }
             return State.RUNNING;
         }
@@ -148,7 +150,7 @@ final class Kernel {
         cmd.add(BatteryLink.socketPath(c).getPath());
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
-        if (device.ios()) {
+        if (device.wifiBridge()) {
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
         }
@@ -295,7 +297,7 @@ final class Kernel {
             Log.i(TAG, "booted: " + ikernel);
             BatteryLink.poke();
             TorchLink.poke();
-            if (device.ios()) {
+            if (device.wifiBridge()) {
                 WifiLink.start(c);
                 WifiLink.poke();
             }
