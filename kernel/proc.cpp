@@ -553,10 +553,13 @@ bool read_shebang(const char* guest_path, std::vector<std::string>* words) {
 }
 }  // namespace
 
-void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
+void exec_image(const char* path_in, const char* invoked_path, const char* const* argv_in,
+                const char* const* envp_in) {
   // Copy everything that may live in the old image first.
   char path_buf[path::kMax];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
+  char invoked_buf[path::kMax];
+  snprintf(invoked_buf, sizeof invoked_buf, "%s", invoked_path);
   int argc = 0, nenv = 0;
   while (argv_in && argv_in[argc]) ++argc;
   while (envp_in && envp_in[nenv]) ++nenv;
@@ -604,7 +607,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     char** next = static_cast<char**>(calloc(new_argc + 1, sizeof(char*)));
     int n = 0;
     for (const std::string& word : shebang) next[n++] = strdup(word.c_str());
-    next[n++] = strdup(path_buf);
+    next[n++] = strdup(invoked_buf);
     for (int i = 1; i < argc; ++i) next[n++] = argv[i];
     if (argc > 0) free(argv[0]);
     free(argv);
@@ -1679,7 +1682,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (setexec) note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(gpath, argv, envp);
+  exec_image(gpath, gpath, argv, envp);
 }
 
 // fork(): the child is a copy of this process (the host's fork) with only the calling
@@ -1773,6 +1776,8 @@ trap::Sys fork() {
 trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char hpath[path::kMax], canonical[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[0]);
+  char invoked[path::kMax];
+  snprintf(invoked, sizeof invoked, "%s", gpath);
   if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
   if (!trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
@@ -1791,7 +1796,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   trap::reset_sync_after_fork();
   note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(canonical, argv, envp);
+  exec_image(canonical, invoked, argv, envp);
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose
