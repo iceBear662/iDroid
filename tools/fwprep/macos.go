@@ -553,6 +553,9 @@ var macCoreDaemons = map[string]bool{
 	"com.apple.lsd":                            true,
 	"com.apple.iconservices.iconservicesagent": true,
 	"com.apple.iconservices.iconservicesd":     true,
+	// Wi-Fi status comes from the host bridge; airportd starts on the IO80211Controller
+	// match and publishes CoreWLAN's state.
+	"com.apple.airportd": true,
 }
 
 // Jobs cut from boot. The Apple Intelligence services System Settings.app waits for from
@@ -616,7 +619,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.postfix.master":                   true,
 	"com.apple.postfix.newaliases":               true,
 	"com.apple.findmymacd":                       true,
-	"com.apple.airportd":                         true,
 	"com.apple.biometrickitd":                    true,
 	"com.apple.fairplaydeviceidentityd":          true,
 	"com.apple.usbmuxd":                          true,
@@ -659,29 +661,31 @@ var macCoreAgents = map[string]bool{
 	"com.apple.SystemUIServer.agent":                       true,
 	"com.apple.controlcenter":                              true,
 	"com.apple.controlcenter.PreloginSystemBannerRenderer": true,
-	"com.apple.notificationcenterui":                       true,
-	"com.apple.notificationcenterui.agent":                 true,
-	"com.apple.UserEventAgent-Aqua":                        true,
-	"com.apple.UserEventAgent-LoginWindow":                 true,
-	"com.apple.cfprefsd.xpc.agent":                         true,
-	"com.apple.distnoted.xpc.agent":                        true,
-	"com.apple.pboard":                                     true,
-	"com.apple.fontd":                                      true,
-	"com.apple.fontd.useragent":                            true,
-	"com.apple.iconservices.iconservicesagent":             true,
-	"com.apple.imklaunchagent":                             true,
-	"com.apple.TextInputMenuAgent":                         true,
-	"com.apple.TextInputSwitcher":                          true,
-	"com.apple.talagent":                                   true,
-	"com.apple.coreservices.uiagent":                       true,
-	"com.apple.coreservices.sharedfilelistd":               true,
-	"com.apple.lsd":                                        true,
-	"com.apple.tccd":                                       true,
-	"com.apple.trustd.agent":                               true,
-	"com.apple.secinitd":                                   true,
-	"com.apple.CoreAuthentication.agent":                   true,
-	"com.apple.wallpaper":                                  true,
-	"com.apple.wallpaper.agent":                            true,
+	// Wi-Fi status UI; its KeepAlive PathState fires when airportd creates /private/var/run/wifi.
+	"com.apple.wifi.WiFiAgent":                 true,
+	"com.apple.notificationcenterui":           true,
+	"com.apple.notificationcenterui.agent":     true,
+	"com.apple.UserEventAgent-Aqua":            true,
+	"com.apple.UserEventAgent-LoginWindow":     true,
+	"com.apple.cfprefsd.xpc.agent":             true,
+	"com.apple.distnoted.xpc.agent":            true,
+	"com.apple.pboard":                         true,
+	"com.apple.fontd":                          true,
+	"com.apple.fontd.useragent":                true,
+	"com.apple.iconservices.iconservicesagent": true,
+	"com.apple.imklaunchagent":                 true,
+	"com.apple.TextInputMenuAgent":             true,
+	"com.apple.TextInputSwitcher":              true,
+	"com.apple.talagent":                       true,
+	"com.apple.coreservices.uiagent":           true,
+	"com.apple.coreservices.sharedfilelistd":   true,
+	"com.apple.lsd":                            true,
+	"com.apple.tccd":                           true,
+	"com.apple.trustd.agent":                   true,
+	"com.apple.secinitd":                       true,
+	"com.apple.CoreAuthentication.agent":       true,
+	"com.apple.wallpaper":                      true,
+	"com.apple.wallpaper.agent":                true,
 	// WidgetKit's timeline daemon. Without it, desktop widgets have no entry to draw and
 	// stay blank white cards. Keep its original event triggers as well.
 	"com.apple.chronod": true,
@@ -789,7 +793,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-7\n"
+const macLaunchdPruneVersion = "mac-8\n"
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.

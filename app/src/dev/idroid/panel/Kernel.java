@@ -131,7 +131,7 @@ final class Kernel {
         cmd.add(BatteryLink.socketPath(c).getPath());
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
-        if (device.ios()) {
+        if (device.wifiBridge()) {
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
         }
@@ -379,7 +379,7 @@ final class Kernel {
      */
     static synchronized void switchTo(Context c, Device d) {
         BackgroundService.stop();
-        if (!d.ios()) WifiLink.stop();
+        if (!d.wifiBridge()) WifiLink.stop();
         ExitReport.finish();
         killAll();
         stats = null;
