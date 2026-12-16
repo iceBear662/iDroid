@@ -95,6 +95,20 @@ bool can_inspect(int32_t target, int32_t caller) {
   return proc::cred_of_pid(target, &tc) && tc.euid == proc::cred().euid;
 }
 
+// XNU's cansignal(): init may not be signalled even by root; root may signal anything
+// else; a non-root sender's real or effective UID must match the target's real or saved
+// UID. (SIGCONT's same-session exception does not apply to proc_terminate.)
+bool can_signal(int32_t target, int32_t caller) {
+  if (target == caller) return true;
+  if (target == 1) return false;
+  const proc::Cred cc = proc::cred();
+  if (cc.euid == 0) return true;
+  proc::Cred tc{};
+  return proc::cred_of_pid(target, &tc) &&
+         (cc.ruid == tc.ruid || cc.ruid == tc.svuid ||
+          cc.euid == tc.ruid || cc.euid == tc.svuid);
+}
+
 void fill_vinfo_stat(uint8_t* dst, const struct stat& st) {
   uint32_t dev = static_cast<uint32_t>(st.st_dev);
   uint16_t mode = static_cast<uint16_t>(st.st_mode);
@@ -596,7 +610,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (pid == caller) return Sys::fail(d::EPERM_);
       // XNU finds the process before checking whether the caller may signal it.
       if (proc::host_pid_of(pid) <= 0) return Sys::fail(d::ESRCH_);
-      if (!can_inspect(pid, caller)) return Sys::fail(d::EPERM_);
+      if (!can_signal(pid, caller)) return Sys::fail(d::EPERM_);
       int error = proc::terminate_process(pid);
       if (error) return Sys::fail(error);
       return Sys::ok(SIGKILL);
