@@ -1310,6 +1310,106 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 	}
 }
 
+// TestRefreshMacLaunchdRestoresChronodFromOrig verifies the upgrade path for roots prepared
+// before chronod was removed from macDisabledAgents: the LaunchAgent and cache entry live
+// only in .orig until a prune with the new stamp restores them.
+func TestRefreshMacLaunchdRestoresChronodFromOrig(t *testing.T) {
+	if macDisabledAgents["com.apple.chronod"] {
+		t.Fatal("com.apple.chronod must not be disabled: WidgetKit desktop widgets need it")
+	}
+	if !macCoreAgents["com.apple.chronod"] {
+		t.Fatal("com.apple.chronod should keep its original triggers as a core macOS agent")
+	}
+
+	root := t.TempDir()
+	for _, rel := range []string{
+		"System/Library/xpc",
+		"System/Library/LaunchAgents",
+		"System/Library/LaunchAgents.orig",
+		"System/Library/LaunchDaemons",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const program = "System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod"
+	if err := os.MkdirAll(filepath.Join(root, filepath.Dir(program)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, program), []byte("chronod"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	chronod := map[string]any{
+		"Label":            "com.apple.chronod",
+		"ProgramArguments": []string{"/" + program},
+		"RunAtLoad":        false,
+		"KeepAlive":        map[string]any{"Crashed": true},
+		"LaunchEvents":     map[string]any{"com.apple.notifyd.matching": map[string]any{"clock": true}},
+		"MachServices":     map[string]any{"com.apple.chrono.controlcenter": true},
+	}
+	rawChronod, err := plist.Marshal(chronod, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "/System/Library/LaunchAgents/com.apple.chronod.plist"
+	if err := os.WriteFile(filepath.Join(root, "System/Library/LaunchAgents.orig/com.apple.chronod.plist"),
+		rawChronod, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	origCache := map[string]any{
+		"LaunchDaemons": map[string]any{key: chronod},
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist.orig"), origCache); err != nil {
+		t.Fatal(err)
+	}
+	// The current cache represents a root pruned by the old rules: chronod is gone.
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist"),
+		map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned"),
+		[]byte("mac-6\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := refreshMacLaunchd(root); err != nil {
+		t.Fatalf("refreshMacLaunchd: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned")); err != nil ||
+		string(b) != macLaunchdPruneVersion {
+		t.Fatalf("stamp = %q (%v), want %q", b, err, macLaunchdPruneVersion)
+	}
+	active, err := os.ReadFile(filepath.Join(root, "System/Library/LaunchAgents/com.apple.chronod.plist"))
+	if err != nil {
+		t.Fatalf("chronod LaunchAgent not restored: %v", err)
+	}
+	if !bytes.Equal(active, rawChronod) {
+		t.Fatal("chronod LaunchAgent was rewritten instead of restored with its original triggers")
+	}
+
+	rawCache, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/launchd.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(rawCache, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds, _ := doc["LaunchDaemons"].(map[string]any)
+	job, _ := lds[key].(map[string]any)
+	if job == nil {
+		t.Fatal("chronod job was not restored to launchd.plist")
+	}
+	if job["KeepAlive"] == nil || job["LaunchEvents"] == nil {
+		t.Fatalf("chronod lost its original KeepAlive/LaunchEvents: %#v", job)
+	}
+	if services, _ := job["MachServices"].(map[string]any); services == nil {
+		t.Fatal("chronod lost its MachServices")
+	}
+}
+
 // System Settings' Apple Intelligence pane waits for XPC replies from daemons the prune
 // would otherwise cut out of the cache: they stay on demand, everything else stays pruned.
 func TestMacSettingsServicesStayOnDemand(t *testing.T) {
@@ -1727,7 +1827,7 @@ func TestEnsureMacDNSJob(t *testing.T) {
 				"Label":            "com.apple.mDNSResponder.reloaded",
 				"ProgramArguments": []any{"/usr/sbin/mDNSResponder"},
 				"MachServices": map[string]any{
-					"com.apple.dnssd.service":        true,
+					"com.apple.dnssd.service":         true,
 					"com.apple.mDNSResponder.control": true,
 				},
 			},
