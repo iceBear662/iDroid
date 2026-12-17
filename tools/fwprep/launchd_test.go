@@ -2168,6 +2168,101 @@ func TestRefreshMacLaunchdRestoresMenuBarAgent(t *testing.T) {
 	}
 }
 
+// TestRefreshMacLaunchdRestoresStatusKitAgent verifies the upgrade path for roots that
+// pruned StatusKitAgent.  The agent is small and on demand, and its absence leaves
+// replicatord and status-aware UI with failed Mach service lookups.
+func TestRefreshMacLaunchdRestoresStatusKitAgent(t *testing.T) {
+	if macDisabledAgents["com.apple.StatusKitAgent"] {
+		t.Fatal("com.apple.StatusKitAgent must not be disabled")
+	}
+	if !macCoreAgents["com.apple.StatusKitAgent"] {
+		t.Fatal("com.apple.StatusKitAgent must be a core macOS agent")
+	}
+
+	root := t.TempDir()
+	for _, rel := range []string{
+		"System/Library/xpc",
+		"System/Library/LaunchAgents",
+		"System/Library/LaunchAgents.orig",
+		"System/Library/LaunchDaemons",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const program = "System/Library/PrivateFrameworks/StatusKit.framework/StatusKitAgent"
+	if err := os.MkdirAll(filepath.Join(root, filepath.Dir(program)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, program), []byte("StatusKitAgent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	job := map[string]any{
+		"Label":   "com.apple.StatusKitAgent",
+		"Program": "/" + program,
+		"MachServices": map[string]any{
+			"com.apple.StatusKit.local":     true,
+			"com.apple.StatusKit.publish":   true,
+			"com.apple.StatusKit.subscribe": true,
+		},
+	}
+	rawJob, err := plist.Marshal(job, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "/System/Library/LaunchAgents/com.apple.StatusKitAgent.plist"
+	if err := os.WriteFile(filepath.Join(root, "System/Library/LaunchAgents.orig/com.apple.StatusKitAgent.plist"),
+		rawJob, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	origCache := map[string]any{
+		"LaunchDaemons": map[string]any{key: job},
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist.orig"), origCache); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist"),
+		map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned"),
+		[]byte("mac-9\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := refreshMacLaunchd(root); err != nil {
+		t.Fatalf("refreshMacLaunchd: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned")); err != nil ||
+		string(b) != macLaunchdPruneVersion {
+		t.Fatalf("stamp = %q (%v), want %q", b, err, macLaunchdPruneVersion)
+	}
+	active, err := os.ReadFile(filepath.Join(root, "System/Library/LaunchAgents/com.apple.StatusKitAgent.plist"))
+	if err != nil {
+		t.Fatalf("StatusKitAgent LaunchAgent not restored: %v", err)
+	}
+	if !bytes.Equal(active, rawJob) {
+		t.Fatal("StatusKitAgent LaunchAgent lost its original definition")
+	}
+	rawCache, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/launchd.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(rawCache, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds, _ := doc["LaunchDaemons"].(map[string]any)
+	restored, _ := lds[key].(map[string]any)
+	if restored == nil {
+		t.Fatal("StatusKitAgent job was not restored to launchd.plist")
+	}
+	if services, _ := restored["MachServices"].(map[string]any); services == nil {
+		t.Fatal("StatusKitAgent lost its MachServices")
+	}
+}
+
 // TestRefreshMacLaunchdEnablesMacWifiStack verifies the upgrade path for roots pruned before
 // the Android Wi-Fi bridge was enabled for macOS: airportd and WiFiAgent live only in .orig
 // and must regain their original triggers.

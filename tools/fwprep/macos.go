@@ -664,7 +664,10 @@ var macCoreAgents = map[string]bool{
 	// macOS 27 moved the menu bar's status-item host (including third-party
 	// NSStatusItem scenes) into MenuBarAgent.  Its LaunchAgent is conditional on
 	// MenuBarQFA, which enableMacMenuBarHost keeps enabled.
-	"com.apple.MenuBarAgent":                               true,
+	"com.apple.MenuBarAgent": true,
+	// Local Focus/status presence, publish and subscribe endpoints.  Small on-demand
+	// agent; without it, replicatord and status-aware UI get failed service lookups.
+	"com.apple.StatusKitAgent":                             true,
 	"com.apple.controlcenter":                              true,
 	"com.apple.controlcenter.PreloginSystemBannerRenderer": true,
 	"com.apple.notificationcenterui":                       true,
@@ -766,7 +769,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.ap.promotedcontentd":                          true,
 	"com.apple.appleseed.seedusaged":                         true,
 	"com.apple.appleseed.seedusaged.postinstall":             true,
-	"com.apple.StatusKitAgent":                               true,
 	"com.apple.PowerUIAgent":                                 true,
 	"com.apple.replayd":                                      true,
 	"com.apple.syncdefaultsd":                                true,
@@ -798,8 +800,8 @@ func macJobProgram(job map[string]any) string {
 }
 
 // Bumped whenever the launchd jobs or the feature flags that gate them change.  A bump
-// makes existing roots re-run the pruning/migration instead of keeping mac-8's job set.
-const macLaunchdPruneVersion = "mac-9\n"
+// makes existing roots re-run the pruning/migration instead of keeping the old job set.
+const macLaunchdPruneVersion = "mac-10\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
