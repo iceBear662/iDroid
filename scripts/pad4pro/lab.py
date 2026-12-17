@@ -88,7 +88,7 @@ def stage(d, build_root=ROOT/'build'):
             }
 ''')
     replace(kernel, 'cmd.add("--panel");',
-            '''Log.i("PadLabFrames", "requested=" + geom[0] + "x" + geom[1] + "@" + geom[2]);
+            '''Log.i("PadLabFrames", "requested=" + macPanelSpec);
             cmd.add("--panel");''')
     # ColorOS forces its secure keyboard for VISIBLE_PASSWORD, and NO_SUGGESTIONS makes
     # suggestion-driven IME languages such as Chinese unavailable. Use an ordinary text field.
