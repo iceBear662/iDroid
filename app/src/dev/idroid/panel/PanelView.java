@@ -141,8 +141,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final long WATCH_READY_MS = 45_000;
     /** macOS fades in as soon as WindowServer draws its first frame, or after this fallback. */
     private static final long MAC_READY_MS = 12_000;
-    /** The macOS menu bar's height as a fraction of the guest panel. */
-    private static final float MAC_MENU_BAR_HEIGHT = 0.02f;
+    /**
+     * The macOS menu bar's height as a fraction of the guest panel. It is 30 pt on
+     * macOS 26/27, which is 3.3% of a 1280x905 HiDPI panel; 2% missed the lower part
+     * of the bar, including the status-item hit areas when the bar is scaled.
+     */
+    private static final float MAC_MENU_BAR_HEIGHT = 0.04f;
     private final long readyAtLatest;
     /**
      * After iOS's word: frames that stop for QUIET_MS have taken the Apple logo away; ones that
