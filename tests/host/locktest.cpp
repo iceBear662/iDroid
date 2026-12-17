@@ -622,6 +622,19 @@ int main() {
       printf("shed_tier(16 GB, WebKit at 8%% and 5%%): FAILED\n");
       failures++;
     }
+    // Poster/wallpaper extensions draw the desktop and are not restarted after a kill.
+    const char* wallpaper_providers[] = {
+        "/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/Contents/MacOS/WallpaperAerialsExtension",
+        "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster",
+        "/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/PhotosPosterProvider",
+    };
+    for (const char* provider : wallpaper_providers) {
+      if (proc::shed_tier(provider, 15, small) != -1 || proc::shed_tier(provider, 8, big) != -1 ||
+          proc::shed_tier(provider, 5, small) != -1) {
+        printf("shed_tier(wallpaper provider %s): FAILED (expected -1 at every level)\n", provider);
+        failures++;
+      }
+    }
   }
   // 8 GB: 15% available (1.1 GB) is below the 1.2 GB floor, with few widgets and no swap.
   if (!proc::should_shed_tier0(7594836, 1139225, 0, 0, 0)) {

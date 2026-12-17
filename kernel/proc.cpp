@@ -1028,6 +1028,21 @@ bool is_webkit_helper(std::string_view gp) {
          gp.find("com.apple.WebKit.GPU") != std::string_view::npos;
 }
 
+// The poster and wallpaper extensions draw the desktop itself. WallpaperAgent does not
+// start one again after it is killed, so shedding one leaves a blank desktop until the
+// session restarts (observed with WallpaperAerialsExtension after an early-shed kill).
+bool is_wallpaper_provider_appex(const char* path) {
+  if (!path || !*path) return false;
+  const std::string_view gp(path);
+  const size_t appex = gp.find(".appex/");
+  if (appex == std::string_view::npos) return false;
+  const size_t slash = gp.rfind('/', appex);
+  const std::string_view bundle =
+      (slash == std::string_view::npos) ? gp.substr(0, appex) : gp.substr(slash + 1, appex - slash - 1);
+  return bundle.find("Wallpaper") != std::string_view::npos ||
+         bundle.find("Poster") != std::string_view::npos;
+}
+
 }  // namespace
 
 bool is_early_shed_appex(const char* path) {
@@ -1060,6 +1075,7 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels) {
   if (!path) return -1;
   const std::string_view gp(path);
   if (gp.find(".appex/") != std::string_view::npos) {
+    if (is_wallpaper_provider_appex(path)) return -1;  // does not come back after a kill
     if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 1 : -1;
     if (is_early_shed_appex(path)) return 0;  // on-demand: restarted when asked again
     return pct < levels.interactive_pct ? 0 : -1;
@@ -1115,12 +1131,14 @@ void shed_under_pressure() {
 
   // On Android hosts with large ZRAM (8-16 GB), kswapd compresses anonymous guest pages into
   // swap so MemAvailable stays near 18-25% even while dozens of idle widget/poster .appex
-  // extensions accumulate gigabytes of VmSwap and thrash CPU. Count live restartable
-  // widget/poster/wallpaper .appex processes when pct < 35 so early shedding and
-  // vm.memory_pressure engage before LMK/kswapd saturation, while keeping interactive
-  // extensions (e.g. Share.appex, Folder.appex) untouched until pct < 12 and WebKit/daemons
-  // strictly gated on severe (pct < 6). With less host memory shed_levels() sheds the
-  // on-demand ones whatever their number from 1.2 GB, and WebKit/daemons from 600 MB.
+  // extensions accumulate gigabytes of VmSwap and thrash CPU. Count live
+  // widget/poster/wallpaper/complication .appex processes when pct < 35 so early shedding and
+  // vm.memory_pressure engage before LMK/kswapd saturation. The poster/wallpaper providers
+  // count as memory users here but are never selected as victims (they are not restarted);
+  // interactive extensions such as Share.appex and Folder.appex stay above the on-demand floor,
+  // and WebKit/daemons are strictly gated on severe pressure. With less host memory
+  // shed_levels() sheds the on-demand ones whatever their number from 1.2 GB, and
+  // WebKit/daemons from 600 MB.
   const ShedLevels levels = shed_levels(total_kb);
   int early_appex = 0;
   if (pct >= levels.ondemand_pct && pct < 35) {

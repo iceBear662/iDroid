@@ -111,9 +111,9 @@ int32_t memorystatus_level();
 bool host_mem_available_bytes(uint64_t* out);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
 bool is_protected_daemon(const char* path);
-// True for restartable background widget/poster/wallpaper .appex extensions that may be
-// shed early under ZRAM swap pressure (12-35% MemAvailable) without disrupting interactive
-// extensions such as Share.appex or Folder.appex.
+// True for the widget/poster/wallpaper/complication .appex families the pressure counter
+// considers. shed_tier() never kills a poster or wallpaper provider: it does not restart
+// and its absence leaves the desktop blank.
 bool is_early_shed_appex(const char* path);
 // When the guest sheds under host memory pressure, by how much memory the host has: below
 // each level of MemAvailable (a share of MemTotal) a wider set of processes is shed. Each is
@@ -128,8 +128,10 @@ struct ShedLevels {
                          // but always under interactive_pct: 11% at most)
 };
 ShedLevels shed_levels(long total_kb);
-// The tier a guest process at path is shed in with pct% of host memory available (0 first,
-// then 1), or -1 when it is not shed at that level.
+// Shedding tier of a process at this available-memory percentage: 0 for restartable
+// extensions, 1 for WebKit helpers and non-core daemons, -1 to spare it. Poster and
+// wallpaper providers are always spared; WebKit helpers and daemons only appear at the
+// severe level.
 int shed_tier(const char* path, long pct, const ShedLevels& levels);
 // Whether tier-0 early-shed .appex extensions should be shed given /proc/meminfo counters
 // and the current live early-shed .appex count (accounts for Android ZRAM swap pressure).
