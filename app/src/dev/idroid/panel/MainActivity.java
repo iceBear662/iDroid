@@ -852,6 +852,7 @@ public final class MainActivity extends Activity {
             return;
         }
         resumed = true;
+        if (panel != null && hasWindowFocus()) panel.reapplyRateOnFocus();
         syncMacDisplay();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
@@ -906,6 +907,7 @@ public final class MainActivity extends Activity {
         if (mic != null) mic.focus(resumed && hasFocus && !isInPictureInPictureMode());
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         if (hasFocus) {
+            if (panel != null) panel.reapplyRateOnFocus();
             if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
             applyPanelBrightness();
             if (pendingQuickActions) {

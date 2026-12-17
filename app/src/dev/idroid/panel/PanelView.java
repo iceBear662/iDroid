@@ -1769,6 +1769,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     /**
+     * ColorOS (OPPO, OnePlus and realme) decides a window's refresh rate in its own
+     * OplusScreenMode service.  Its log showed PadLab under a 60 Hz window override at
+     * boot (Win preferred rateId=2) while the panel and other apps ran at 120.  The guest's
+     * later request was visible in the service but the boot's override remained.  Asking
+     * for the panel peak when the Activity reaches the foreground, before the guest has
+     * reported a rate, lets its policy follow the window request.  The request is a ceiling
+     * only: a static screen still falls back to the idle rate.
+     */
+    private static boolean colorOsRefreshPolicy() {
+        String identity = (Build.MANUFACTURER + " " + Build.BRAND)
+                .toLowerCase(java.util.Locale.ROOT);
+        return identity.contains("oppo") || identity.contains("oneplus") || identity.contains("realme");
+    }
+
+    /**
      * iOS draws `hz` times a second at most: this window asks for the mode of the screen that
      * refreshes so (the slowest that is fast enough, of those as large as the one it is in),
      * and the layer of the GPU's pictures for that rate. What the system gives is its to say.
@@ -1777,13 +1792,47 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * set at boot to the capped peak, does not move.
      */
     private void applyRateNow() {
+        applyRateNow(false);
+    }
+
+    /**
+     * Re-assert the rate when the Activity regains window focus.  ColorOS's OplusScreenMode
+     * evaluates the foreground window's request at focus transitions; a request set while
+     * the boot was still coming up can stay at its 60 Hz window override until the next one.
+     */
+    void reapplyRateOnFocus() {
+        if (!colorOsRefreshPolicy()) return;
         boolean saver = saverOnNow();
         saverOn = saver;
-        applyRate(effectiveHz(saver));
+        int hz;
+        if (requestedHz <= 0) {
+            // ColorOS decides its window override when the Activity comes to the
+            // foreground.  Ask for the panel peak there, before the guest has reported
+            // its rate, so the window is not left under a 60 Hz override for the boot.
+            hz = Math.round(Gpu.allowedRate(getContext(), saver));
+        } else
+            hz = requestedHz;
+        if (hz <= 0) return;
+        if (saver) {
+            int cap = Math.round(Gpu.allowedRate(getContext(), true));
+            if (cap < 10) cap = 60;
+            hz = Math.min(hz, cap);
+        }
+        applyRate(hz, true);
+    }
+
+    private void applyRateNow(boolean force) {
+        boolean saver = saverOnNow();
+        saverOn = saver;
+        applyRate(effectiveHz(saver), force);
     }
 
     /** Asks for `hz`: the layer's rate at once, the window's mode on the main thread. */
     private void applyRate(int hz) {
+        applyRate(hz, false);
+    }
+
+    private void applyRate(int hz, boolean force) {
         if (hz <= 0) return;
         DisplayLink.frameRate(this, hz);
         post(() -> {
@@ -1803,8 +1852,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             Window window = ((Activity) getContext()).getWindow();
             WindowManager.LayoutParams attrs = window.getAttributes();
             float rate = best.getRefreshRate();
-            if (attrs.preferredDisplayModeId == best.getModeId() && attrs.preferredRefreshRate == rate) return;
-            attrs.preferredDisplayModeId = best.getModeId();
+            int modeId = best.getModeId();
+            if (!force && attrs.preferredDisplayModeId == modeId && attrs.preferredRefreshRate == rate) return;
+            attrs.preferredDisplayModeId = modeId;
             attrs.preferredRefreshRate = rate;
             window.setAttributes(attrs);
         });
