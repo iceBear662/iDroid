@@ -653,14 +653,18 @@ var macDisabledDaemons = map[string]bool{
 // and AI agents at login.
 var macCoreAgents = map[string]bool{
 	// Wi-Fi status UI; its KeepAlive PathState fires when airportd creates /private/var/run/wifi.
-	"com.apple.wifi.WiFiAgent":                             true,
-	"com.apple.Dock":                                       true,
-	"com.apple.Dock.agent":                                 true,
-	"com.apple.Finder":                                     true,
-	"com.apple.WindowManager":                              true,
-	"com.apple.WindowManager.agent":                        true,
-	"com.apple.SystemUIServer":                             true,
-	"com.apple.SystemUIServer.agent":                       true,
+	"com.apple.wifi.WiFiAgent":       true,
+	"com.apple.Dock":                 true,
+	"com.apple.Dock.agent":           true,
+	"com.apple.Finder":               true,
+	"com.apple.WindowManager":        true,
+	"com.apple.WindowManager.agent":  true,
+	"com.apple.SystemUIServer":       true,
+	"com.apple.SystemUIServer.agent": true,
+	// macOS 27 moved the menu bar's status-item host (including third-party
+	// NSStatusItem scenes) into MenuBarAgent.  Its LaunchAgent is conditional on
+	// MenuBarQFA, which enableMacMenuBarHost keeps enabled.
+	"com.apple.MenuBarAgent":                               true,
 	"com.apple.controlcenter":                              true,
 	"com.apple.controlcenter.PreloginSystemBannerRenderer": true,
 	"com.apple.notificationcenterui":                       true,
@@ -793,7 +797,24 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-8\n"
+// Bumped whenever the launchd jobs or the feature flags that gate them change.  A bump
+// makes existing roots re-run the pruning/migration instead of keeping mac-8's job set.
+const macLaunchdPruneVersion = "mac-9\n"
+
+// enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
+// feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
+// out, the right-side menu bar falls back to a partially working host, and third-party
+// NSStatusItem scenes (Weather, utility apps) never appear.  New roots are seeded in
+// prepareMacOSData; existing roots get the same state when the prune version advances.
+func enableMacMenuBarHost(root string) error {
+	dir := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return writeXMLPlist(filepath.Join(dir, "MenuBar.plist"), map[string]any{
+		"MenuBarQFA": map[string]any{"Enabled": true},
+	})
+}
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
@@ -801,6 +822,9 @@ func applyMacLaunchdPruning(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
+	if err := enableMacMenuBarHost(root); err != nil {
+		return err
+	}
 	if err := pruneMacLaunchd(root); err != nil {
 		return err
 	}
@@ -2225,11 +2249,6 @@ func prepareMacOSData(root string) error {
 	}
 
 	ffDir := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain")
-	if err := writeXMLPlist(filepath.Join(ffDir, "MenuBar.plist"), map[string]any{
-		"MenuBarQFA": map[string]any{"Enabled": false},
-	}); err != nil {
-		return err
-	}
 	if err := writeXMLPlist(filepath.Join(ffDir, "IconServices.plist"), map[string]any{
 		"EnhancedGlass":           map[string]any{"Enabled": false},
 		"debug_placeholder_icons": map[string]any{"Enabled": false},
