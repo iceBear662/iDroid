@@ -1991,6 +1991,35 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    /** Maps Android view coordinates (px, py) into iOS portrait panel coordinates [0..1]x[0..1]. */
+    private boolean mapToPanel(float px, float py, float[] out) {
+        float u, v;
+        int q;
+        synchronized (lock) {
+            if (mac && externalHolder != null) {
+                int vw = getWidth(), vh = getHeight();
+                if (vw <= 0 || vh <= 0) return false;
+                float panelAspect = screen.width() > 0 && screen.height() > 0
+                        ? screen.width() / screen.height() : defaultAspect;
+                u = clamp01(ExternalTrackpad.normalizeX(px, vw, vh, panelAspect));
+                v = clamp01(ExternalTrackpad.normalizeY(py, vw, vh, panelAspect));
+                q = 0;
+            } else {
+                float sw = screen.width(), sh = screen.height();
+                u = sw > 0f ? clamp01((px - screen.left) / sw) : 0.5f;
+                v = sh > 0f ? clamp01((py - screen.top) / sh) : 0.5f;
+                q = quarterTurns;
+            }
+        }
+        switch (q & 3) {
+            case 1:  out[0] = 1f - v; out[1] = u;      break;
+            case 2:  out[0] = 1f - u; out[1] = 1f - v; break;
+            case 3:  out[0] = v;      out[1] = 1f - u; break;
+            default: out[0] = u;      out[1] = v;      break;
+        }
+        return true;
+    }
+
     /** Maps each sample directly into this finger's portrait panel coordinates. */
     private void send(long nanos, int finger, int phase, float px, float py) {
         float u, v;
