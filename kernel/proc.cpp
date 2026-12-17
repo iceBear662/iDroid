@@ -1769,7 +1769,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (flags & 0x08) {  // POSIX_SPAWN_SETSIGMASK: apply signal mask
     guest_signals_set_mask(current_thread(), sigmask);
   }
-  if (setexec) note_exec();
+  if (setexec) {
+    // SETEXEC replaces this image in place, like execve. Do not hand the old image's
+    // workqueue pool to the new one: those workers' stacks belong to the replaced
+    // image. Otherwise a request from the new image (xpcproxy -> WeatherMenu) can
+    // wake an old idle worker and fault while it fills its event list.
+    threads::reset_after_fork();
+    note_exec();
+  }
   trap::necp_reset(trap::NecpReset::Exec);
   exec_image(gpath, argv, envp);
 }
