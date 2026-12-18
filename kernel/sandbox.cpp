@@ -95,6 +95,7 @@ bool evaluate_guest_path_denied(const char* guest_path, bool need_write) {
   if (euid == 0 || g_bypass_entitlement) return false;
   if (!is_potentially_protected_path(guest_path)) return false;
   if (!proc::has_container()) return false;
+  if (!need_write && is_shared_chrono_data(guest_path)) return false;
 
   char self_container[kMaxPathLen];
   if (!current_self_container(self_container, sizeof self_container)) return false;
@@ -181,6 +182,7 @@ CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool 
   if (!proc::container_of_pid(target_pid, target_container, sizeof target_container)) {
     return CheckResult::kAllow;
   }
+  if (!need_write && is_shared_chrono_data(guest_path)) return CheckResult::kAllow;
 
   char norm[kMaxSubjectLen];
   if (!target_requires_extension(target_container, guest_path, norm, sizeof norm)) {

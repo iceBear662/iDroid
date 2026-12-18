@@ -275,6 +275,18 @@ static void test_extension_table_and_policy() {
         sb::should_deny_path(mac_ctx, "/Users/mobile/Library/Containers/com.apple.TextEdit2/Data/a", false));
   check("macOS user Library/Keychains allowed",
         !sb::should_deny_path(mac_ctx, "/Users/mobile/Library/Keychains/login.keychain-db", false));
+  // WidgetKit's shared Chrono snapshots under an extension's SystemData are read by
+  // NotificationCenter across containers; allow reads only.
+  const char* chrono_snapshot =
+      "/Users/mobile/Library/Containers/com.apple.weather.widget/Data/SystemData/com.apple.chrono/placeholders/w";
+  check("macOS shared WidgetKit Chrono snapshot read allowed",
+        !sb::should_deny_path(mac_ctx, chrono_snapshot, false));
+  check("macOS shared WidgetKit Chrono snapshot write denied",
+        sb::should_deny_path(mac_ctx, chrono_snapshot, true));
+  check("macOS Chrono lookalike still denied",
+        sb::should_deny_path(mac_ctx,
+            "/Users/mobile/Library/Containers/com.apple.weather.widget/Data/SystemData/com.apple.chrono2/w",
+            false));
 
   // Table exhaustion and slot reuse.
   int64_t handles[sb::kMaxExtensions];
