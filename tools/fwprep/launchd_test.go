@@ -1138,6 +1138,9 @@ func TestSharingdServesTheShareSheet(t *testing.T) {
 // CHSIntentReference through them, and an old root that has them disabled gets them back.
 func TestControlWidgetIntentDaemons(t *testing.T) {
 	labels := []string{"com.apple.siriactionsd", "com.apple.linkd"}
+	if macDisabledAgents["com.apple.siriactionsd"] {
+		t.Fatal("siriactionsd must stay enabled on the Mac root for WidgetKit Control/App Intents")
+	}
 	for _, l := range launchdDisabledLabels {
 		for _, want := range labels {
 			if l == want {
@@ -1946,13 +1949,15 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	for _, removed := range []string{
 		"/System/Library/LaunchDaemons/com.apple.PowerUIAgent.plist",
 		"/System/Library/LaunchAgents/com.apple.replayd.plist",
-		"/System/Library/LaunchAgents/com.apple.siriactionsd.plist",
 		"/System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist",
 		"/System/Library/LaunchAgents/dev.idroid.macos.desktop.plist",
 	} {
 		if lds[removed] != nil {
 			t.Errorf("expected %s pruned from launchd.plist", removed)
 		}
+	}
+	if lds["/System/Library/LaunchAgents/com.apple.siriactionsd.plist"] == nil {
+		t.Error("siriactionsd must stay on demand: WidgetKit Control/App Intents need its service")
 	}
 	if lds["/System/Library/LaunchDaemons/com.apple.WindowServer.plist"] == nil {
 		t.Error("WindowServer was unexpectedly removed")
@@ -1987,12 +1992,14 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		"Library/Application Support/iDroid/wallpaper.jpg",
 		"Library/Application Support/iDroid",
 		"System/Library/LaunchAgents/com.apple.replayd.plist",
-		"System/Library/LaunchAgents/com.apple.siriactionsd.plist",
 		"Library/Apple/System/Library/LaunchDaemons/com.apple.usbmuxd.plist",
 	} {
 		if _, err := os.Stat(filepath.Join(root, removed)); !os.IsNotExist(err) {
 			t.Errorf("expected %s removed after refresh (err=%v)", removed, err)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchAgents/com.apple.siriactionsd.plist")); err != nil {
+		t.Errorf("siriactionsd agent was not restored after refresh: %v", err)
 	}
 	// XProtect startup scan definitions must keep their original startup triggers intact.
 	for _, rel := range []string{
