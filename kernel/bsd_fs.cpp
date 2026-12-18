@@ -1344,6 +1344,10 @@ Sys quarantine_attr(int held, bool write, const QuarantineFileArgs& a) {
   if (n < 0) return Sys::fail(d::err(errno));
   // Raw setxattr callers can write data that has no wire representation.
   if (n == 0 || memchr(buf + 2, 0, n)) return Sys::fail(d::EINVAL_);
+  buf[2 + n] = 0;
+  // Existing Safari downloads predate the write-side compatibility rule. Approve their
+  // record for this read so LaunchServices opens them; fwprep approves the extracted tree.
+  approve_safari_dmg_quarantine(hp, buf + 2, static_cast<size_t>(n));
   uint64_t used = n + 3;
   if (cap < used) return Sys::fail(d::ERANGE_);
   if (!copy_out(a.data, buf, used) || !copy_out(a.size, &used, sizeof used)) return Sys::fail(d::EFAULT_);

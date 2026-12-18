@@ -304,3 +304,36 @@ func TestMacAppsHdiutil(t *testing.T) {
 		})
 	}
 }
+
+func TestImageQuarantineSafari(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "Safari-*.dmg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	q := []byte("0003;12345678;Safari;")
+	if err := unix.Setxattr(f.Name(), quarantineAttr, q, 0); err != nil {
+		if err == unix.ENOTSUP {
+			t.Skip("no xattrs on this filesystem")
+		}
+		t.Fatal(err)
+	}
+	got, err := imageQuarantine(int(f.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "0043;12345678;Safari;"; string(got) != want {
+		t.Fatalf("Safari image quarantine = %q, want %q", got, want)
+	}
+	other := []byte("0003;12345678;Firefox;")
+	if err := unix.Setxattr(f.Name(), quarantineAttr, other, 0); err != nil {
+		t.Fatal(err)
+	}
+	got, err = imageQuarantine(int(f.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(other) {
+		t.Fatalf("non-Safari image quarantine changed: %q", got)
+	}
+}

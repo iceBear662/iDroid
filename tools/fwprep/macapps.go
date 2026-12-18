@@ -281,7 +281,44 @@ func imageQuarantine(fd int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return q[:n], nil
+	return approveSafariImageQuarantine(q[:n]), nil
+}
+
+// iDroid compatibility: the kernel accepts Safari disk-image quarantine records on read,
+// but Gatekeeper still rejects the volume/app files that inherit the old 0003 record.
+// Approve the record copied into the extracted tree, as the kernel does for new Safari
+// .dmg writes. This also lets unsigned Safari disk images through and should go away once
+// the quarantine assessment accepts them.
+func approveSafariImageQuarantine(q []byte) []byte {
+	first := bytes.IndexByte(q, ';')
+	if first != 4 {
+		return q
+	}
+	var flags uint32
+	for _, c := range q[:first] {
+		var v uint32
+		switch {
+		case c >= '0' && c <= '9':
+			v = uint32(c - '0')
+		case c >= 'a' && c <= 'f':
+			v = uint32(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v = uint32(c-'A') + 10
+		default:
+			return q
+		}
+		flags = flags<<4 | v
+	}
+	second := bytes.IndexByte(q[first+1:], ';')
+	if second < 0 || !bytes.HasPrefix(q[first+1+second+1:], []byte("Safari")) {
+		return q
+	}
+	if flags&0x40 != 0 {
+		return q
+	}
+	out := append([]byte(nil), q...)
+	copy(out[:4], fmt.Sprintf("%04x", flags|0x40))
+	return out
 }
 
 func (w *appWriter) mark(f *os.File) error {

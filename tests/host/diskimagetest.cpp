@@ -1127,6 +1127,7 @@ static void test_quarantine_safari_dmg(const std::string& top) {
   put_file(dir + "/Safari.dmg", 1);
   put_file(dir + "/Safari.iso", 1);
   put_file(dir + "/Firefox.dmg", 1);
+  put_file(dir + "/Read.dmg", 1);
   const bool was_mac = darwin::g_macos_ssv;
   darwin::g_macos_ssv = true;
   const auto path = [](const char* name) {
@@ -1164,6 +1165,16 @@ static void test_quarantine_safari_dmg(const std::string& top) {
         "Safari non-dmg quarantine stays unchanged");
   check(unchanged("Firefox.dmg", "q/0003;00000000;Firefox;"),
         "another downloader's .dmg quarantine stays unchanged");
+  {
+    char old[] = "0003;00000000;Safari;";
+    if (setxattr((dir + "/Read.dmg").c_str(), "user.com.apple.quarantine", old, sizeof old - 1, 0) != 0)
+      fatal("set raw quarantine: %s", strerror(errno));
+    char out2[128] = {};
+    uint64_t size2 = sizeof out2;
+    check(!read_record(path("Read.dmg"), out2, &size2) && size2 == sizeof("q/0043;00000000;Safari;") &&
+              !strcmp(out2, "q/0043;00000000;Safari;"),
+          "an existing Safari .dmg quarantine is approved on read");
+  }
   darwin::g_macos_ssv = was_mac;
 }
 
