@@ -565,6 +565,8 @@ var macCoreDaemons = map[string]bool{
 // so cutting them out hangs the pane ("SWIFT TASK CONTINUATION MISUSE: performSetup()
 // leaked its continuation"). Absent here they stay in the cache without RunAtLoad/
 // KeepAlive/LaunchEvents, and launchd spawns them on demand through MachServices.
+// Keep airportd on demand too. Even with only Ethernet, reopening Wi-Fi in System
+// Settings waits synchronously for CoreWLAN's isNetworkServiceEnabled reply.
 // Telemetry (analyticsd, SubmitDiagInfo, replayd) stays cut: the pane does not wait for it.
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,

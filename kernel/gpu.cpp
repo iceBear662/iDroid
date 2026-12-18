@@ -538,8 +538,8 @@ void tell_gone_ports() {
   if (fd >= 0) give_plain(fd, true);
 }
 
-int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
-                    uint64_t struct_out_max, std::vector<uint64_t>& out,
+int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::string& struct_in,
+                    uint64_t struct_out_max, std::span<uint64_t> out,
                     std::vector<uint8_t>& struct_out, gpulink::Op op = gpulink::kMethod,
                     bool require_open = false) {
   const bool bad_args = in.size() > gpulink::kScalars || out.size() > gpulink::kScalars ||
@@ -557,9 +557,7 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
     uint64_t at = 0, length = 0;
     if (!iosurface::pages_for_gpu(static_cast<uint32_t>(in[4]), in[0], in[1], &at, &length))
       return kIOReturnUnsupported;
-    std::vector<uint64_t> more(in);
-    more.push_back(at);
-    more.push_back(length);
+    const uint64_t more[] = {in[0], in[1], in[2], in[3], in[4], in[5], at, length};
     return host_method(selector, more, struct_in, struct_out_max, out, struct_out, op, require_open);
   }
   if (selector == kRgfxSelFree && in.size() == 1) {
@@ -818,8 +816,8 @@ void reset_after_fork() {
   g_opens = 0;
 }
 
-int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in,
-               const std::string& struct_in, uint64_t struct_out_max, std::vector<uint64_t>& out,
+int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
+               const std::string& struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
                std::vector<uint8_t>& struct_out) {
   struct_out.clear();
   if (!g_present) return kIOReturnUnsupported;
@@ -932,8 +930,8 @@ uint64_t event_port_open() {
   return any_call(gpulink::kEventPort, {}, &name) == 0 ? name : 0;
 }
 
-int32_t event_method(uint64_t name, uint32_t selector, const std::vector<uint64_t>& in,
-                     std::vector<uint64_t>& out) {
+int32_t event_method(uint64_t name, uint32_t selector, std::span<const uint64_t> in,
+                     std::span<uint64_t> out) {
   // reims-vgpu's kRgfxSharedEventMethodExport and kRgfxSharedEventMethodImport: the context,
   // the event's id and its listen queue's in; the device's status out, and the value for an
   // import.
@@ -949,7 +947,8 @@ int32_t event_method(uint64_t name, uint32_t selector, const std::vector<uint64_
   }
   tell_gone_ports();
   std::vector<uint8_t> none;
-  return host_method(0, {name, in[0], in[1], in[2]}, std::string(), 0, out, none,
+  const uint64_t args[] = {name, in[0], in[1], in[2]};
+  return host_method(0, args, std::string(), 0, out, none,
                      exporting ? gpulink::kEventExport : gpulink::kEventImport);
 }
 
@@ -996,12 +995,8 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
                                                        wait_value, timeout_ms, signal_name, signal_value}, &out);
   if (result == kIOReturnUnsupported) return gpulink::SwapResult::Separate;
   // A lost reply may follow a completed present. Do not replay it.
-  if (result != 0 || !out) {
-    // Recheck the producer before the panel reads the surface.
-    event_wait(wait_name, wait_value, timeout_ms);
-    return gpulink::SwapResult::Panel;
-  }
-  return static_cast<gpulink::SwapResult>(out);
+  // The caller must retire its registered front before any recovery RPC.
+  return gpulink::swap_reply(result == 0, out);
 }
 
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {

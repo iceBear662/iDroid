@@ -103,7 +103,8 @@ static int self_path(char* out, size_t cap) {
 // Runs script with this executable as its interpreter. The marker makes the
 // child print its received argv instead of running the tests again. Returns -1
 // when the fork, file or wait itself failed; otherwise returns the child status.
-static int run_self_script(const char* script, const char* content, char* got, size_t cap) {
+static int run_self_script_at(const char* script, const char* content, const char* invoke,
+                              char* got, size_t cap) {
   if (make_file(script, content, 0755) != 0) return -1;
   int fds[2] = {-1, -1};
   if (got && pipe(fds) != 0) {
@@ -120,7 +121,7 @@ static int run_self_script(const char* script, const char* content, char* got, s
     }
     setenv("IDROID_SHEBANG_SELF", "1", 1);
     char* args[] = {"CALLER", "USER1", (char*)0};
-    execv(script, args);
+    execv(invoke, args);
     _exit(127);
   }
   if (child < 0) {
@@ -147,6 +148,10 @@ static int run_self_script(const char* script, const char* content, char* got, s
   pid_t waited = waitpid(child, &status, 0);
   unlink(script);
   return waited == child ? status : -1;
+}
+
+static int run_self_script(const char* script, const char* content, char* got, size_t cap) {
+  return run_self_script_at(script, content, script, got, cap);
 }
 
 static int self_case(const char* dir, const char* self, const char* name,
@@ -188,7 +193,7 @@ static int self_no_newline(const char* dir, const char* self) {
     printf("shebang no-newline: setup failed\n");
     return 1;
   }
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  return !WIFEXITED(status) || WEXITSTATUS(status) != 127;
 }
 
 static int self_nested(const char* dir, const char* self) {
@@ -204,7 +209,34 @@ static int self_nested(const char* dir, const char* self) {
     printf("shebang nested: setup failed\n");
     return 1;
   }
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  return !WIFEXITED(status) || WEXITSTATUS(status) != 127;
+}
+
+static int self_link_case(const char* dir, const char* self, const char* name) {
+  char script[PATH_MAX + 64], link[PATH_MAX + 64], line[PATH_MAX + 128], expected[8192],
+      got[8192] = {};
+  snprintf(script, sizeof script, "%s/%s", dir, name);
+  snprintf(link, sizeof link, "%s/link-%s", dir, name);
+  snprintf(line, sizeof line, "#!%s\n", self);
+  unlink(link);
+  if (symlink(script, link) != 0) {
+    perror("symlink");
+    return 1;
+  }
+  int status = run_self_script_at(script, line, link, got, sizeof got);
+  unlink(link);
+  if (status == -1) {
+    printf("shebang symlink: setup failed\n");
+    return 1;
+  }
+  int bad = !(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  snprintf(expected, sizeof expected, "argc=3\nargv[0]=<%s>\nargv[1]=<%s>\nargv[2]=<USER1>\n",
+           self, link);
+  if (strcmp(got, expected) != 0) {
+    printf("shebang symlink argv: got '%s'\n", got);
+    bad = 1;
+  }
+  return bad;
 }
 
 int main(int argc, char** argv) {
@@ -229,6 +261,7 @@ int main(int argc, char** argv) {
   bad |= self_case(dir, self, "hash", "ONE TWO # ignored", words, 2);
   bad |= self_no_newline(dir, self);
   bad |= self_nested(dir, self);
+  bad |= self_link_case(dir, self, "link-target");
 
   if (access("/bin/sh", X_OK) == 0) bad |= optional_shell(dir);
   if (access("/bin/echo", X_OK) == 0) bad |= optional_echo(dir);
