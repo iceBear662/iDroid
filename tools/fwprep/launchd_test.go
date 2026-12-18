@@ -2197,7 +2197,7 @@ func TestRefreshMacLaunchdEnablesMacWifiStack(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned"),
-		[]byte("mac-7\n"), 0o644); err != nil {
+		[]byte("mac-10\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := refreshMacLaunchd(root); err != nil {
