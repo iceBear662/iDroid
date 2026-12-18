@@ -12,6 +12,8 @@
 #include "cred.h"
 #include "trap.h"
 
+struct rusage;
+
 namespace idroid::proc {
 
 // Sets up the process table with the first process (pid 1, task 0).
@@ -21,6 +23,11 @@ void init_first(int32_t pid);
 void mark_exec_pipe(int fd);
 int32_t self_pid();
 
+// Private file-table helpers have no guest PID. Pair every successful
+// clone_helper with wait_helper so pid 1 can collect abandoned helpers.
+int clone_helper(int (*fn)(void*), void* stack, int flags, void* arg);
+int wait_helper(int pid, int* status, bool nohang = false);
+
 // A kernel object shared by every process, created in the first one (names are fixed in
 // proc.cpp: "personas").
 void* shared_slot(const char* name, size_t size);
@@ -28,7 +35,12 @@ void* shared_slot(const char* name, size_t size);
 // EVFILT_PROC: a shared word bumped (and futex-woken) on every exec, fork and exit, and a
 // process's counters. False if there is no such process.
 std::atomic<uint32_t>* events_word();
-bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status);
+struct ExitWatch;
+void unwatch_exit(ExitWatch* watch);
+// A knote passes a null handle at registration and keeps the resulting
+// handle until detach. After collection, false still returns its exit status.
+bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
+                 ExitWatch** watch = nullptr);
 
 // EVFILT_SIGNAL: a signal posted to guest process `pid`, counted per signal number so a
 // watching kevent gets it whether the signal is masked, ignored or handled. Only counted
@@ -47,9 +59,9 @@ uint32_t watch_signal(int32_t dsig);
 // process table lock. Writes the stored path to `canonical_out` when non-null.
 void record_exec_image(const char* guest_path, char* canonical_out, size_t canonical_cap);
 
-// Reads and validates the guest _posix_spawnattr prefix (16 bytes) via trap::copy_in.
-// Returns 0 when attr_size is 0 or 16 readable guest bytes are copied into `out`.
-int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16]);
+// Read the 16-byte _posix_spawnattr prefix and the process type if present.
+// A zero size ignores attr. An absent type is zero, preserving the inherited type.
+int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t& proc_type);
 
 // Resolves the executable path for posix_spawn, copying and validating guest
 // _posix_spawn_file_actions via trap::copy_in and applying PSFA_CHDIR sequentially.
@@ -66,7 +78,7 @@ int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
 [[noreturn]] void exec_image(const char* path, const char* invoked_path, const char* const* argv,
                              const char* const* envp);
 
-// The guest process is ending (exit or a fatal signal): release its kernel objects.
+// Reports exit; the parent releases kernel objects after confirming host process death.
 void on_exit(int status);
 // Records a suspected culprit tweak .dylib from a SpringBoard crash backtrace (or loaded list)
 // so the safe-mode fallback notice can report which tweak to remove in Sileo.
@@ -76,7 +88,16 @@ void note_tweak_culprit(const char* dylib_name, bool from_backtrace);
 void stay_if_ending();
 
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
+// Whether this process was spawned as an app: the process type of its spawn attributes
+// (psa_apptype, POSIX_SPAWN_PROC_TYPE_APP_DEFAULT or _APP_TAL), which a spawn that names none
+// keeps from the process before it, as XNU keeps a task's. XNU starts such a process's main
+// thread at user-interactive QoS; a daemon's at the legacy class.
+bool spawned_as_app();
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);
+// execve() of `path` (a guest path) with `argv` from the kernel, from within any trap: the
+// process becomes that program, with a plain environment (PATH) and the added strings
+// guest_env gives it.
+[[noreturn]] void exec_replace(const char* path, const char* const* argv);
 trap::Sys fork();
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
 trap::Sys kill(trap::Ctx& c, const uint64_t* a);
@@ -163,9 +184,6 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels);
 // restartable widget, poster and wallpaper extensions. Zero leaves them alone.
 int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                 int early_appex);
-// Finds children of this process that died without saying so (see proc.cpp). Returns
-// whether it has children that run.
-bool poll_children();
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
 inline constexpr int kMaxProcs = 512;
@@ -280,14 +298,24 @@ bool audit_session_in_use(int32_t asid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);
+// Whether the running executable image carries a container-bypass entitlement (published at
+// exec in shared process state so remote sandbox_check queries use the running image's policy
+// even if the executable on disk is later replaced).
+void set_sandbox_bypass(bool bypass);
+bool sandbox_bypass_of_pid(int32_t pid);
 // Whether the managed opt-in ElleKit tweak injector was applied to this process by ikernel.
 bool tweak_injected(int32_t pid);
 // Once, in the first process and after init_first: reads the daemons tweaks ask to be loaded
 // into (with --tweaks; /System/Library/Caches/idroid/tweak-daemons, which fwprep writes).
 void load_tweak_daemons();
 // The sandbox data container path of a process (empty if uncontainerized).
-void set_container(int32_t pid, const char* path);
+bool set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
+// Directly indexed, per-Proc-locked snapshot of the calling process's own container path
+// (avoids taking the global process-table lock or scanning PIDs).
+bool self_container(char* out, size_t cap);
+// Lock-free check for whether the calling process currently has a non-empty container.
+bool has_container();
 // Per-task dyld_all_image_infos for SET_DYLD_IMAGES and TASK_DYLD_INFO.
 bool update_dyld_info(uint64_t addr, uint64_t size);
 bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
@@ -296,6 +324,9 @@ void issue_container(int32_t pid, const char* path);
 void consume_container(const char* path);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
+// RUSAGE_CHILDREN: the usage of the guest children this process's wait4 collected (Linux
+// layout). ikernel's own helper processes are not among them.
+void children_usage(struct rusage* out);
 // What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).
 // An exited one stays in the table until its parent reaps it.
 struct Info {
