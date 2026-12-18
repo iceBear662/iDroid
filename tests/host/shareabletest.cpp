@@ -335,7 +335,11 @@ int main() {
                        PROT_READ | PROT_WRITE) == 0 &&
               heap_addr >= vm::kHeapRangeLo && heap_addr + 0x970000 <= vm::kHeapRangeHi,
           "a heap-tagged allocation after it lands in the heap range");
-    if (heap_addr) vm::deallocate(heap_addr, 0x970000);
+    if (heap_addr) {
+      vm::deallocate(heap_addr, 0x970000);
+      // The next child reserves the whole macOS guest range; remove the backing mapping too.
+      munmap(reinterpret_cast<void*>(heap_addr), 0x970000);
+    }
     // A heap-tagged request with its own hint inside the heap range (not its base) is a heap
     // request all the same: it is placed there, not refused for having spilled out.
     uint64_t hinted = vm::kHeapRangeLo + 64 * vm::kPage;
@@ -345,7 +349,10 @@ int main() {
               hinted >= vm::kHeapRangeLo && hinted + 0x970000 <= vm::kHeapRangeHi,
           "a heap-tagged allocation hinted inside the heap range lands there");
     if (hinted != hint && hinted) printf("  (hinted %#llx, placed %#llx)\n", (unsigned long long)hint, (unsigned long long)hinted);
-    if (hinted) vm::deallocate(hinted, 0x970000);
+    if (hinted) {
+      vm::deallocate(hinted, 0x970000);
+      munmap(reinterpret_cast<void*>(hinted), 0x970000);
+    }
     if (cage) vm::mark(cage, kCage, false);
     // Non-heap iOS map_anon keeps the kDefaultRangeEnd cap and rejects 16 GiB.
     {
@@ -406,6 +413,7 @@ int main() {
                 (unsigned long long)heap_a);
       }
 
+      fflush(stderr);
       _exit(ok ? 0 : 1);
     } else if (mac_pid > 0) {
       int st = 0;

@@ -1822,11 +1822,14 @@ int main() {
     uint32_t sh_port = 0;
     uint64_t sh_eid = 0;
     uint64_t tmp = rw_src;
-    check(memobj::make_entry(&sh_sz, 0, (PROT_READ | PROT_WRITE) | 0x020000u /*NAMED_CREATE*/, 0, &sh_port) == 0 &&
-              sh_port != 0 && ipc::kobject_of(sh_port, &sh_eid) == mig::Kobj::kMemEntry &&
-              memobj::map_entry(sh_eid, &tmp, vm::kPage, 0, 0, 0, /*copy=*/false,
-                                PROT_READ | PROT_WRITE) == 0,
-          "remap_new: map shared RW source page");
+    bool sh_ok = memobj::make_entry(&sh_sz, 0, (PROT_READ | PROT_WRITE) | 0x020000u /*NAMED_CREATE*/, 0,
+                                    &sh_port) == 0 &&
+                 sh_port != 0;
+    if (sh_ok) sh_ok = entry_of(sh_port, &sh_eid) == mig::Kobj::kMemEntry;
+    if (sh_ok)
+      sh_ok = memobj::map_entry(sh_eid, &tmp, vm::kPage, 0, 0, 0, /*copy=*/false,
+                                PROT_READ | PROT_WRITE) == 0;
+    check(sh_ok, "remap_new: map shared RW source page");
     tmp = ro_src;
     check(vm::map_anon(&tmp, vm::kPage, 0, 0, PROT_READ) == 0,
           "remap_new: map RO source page");
