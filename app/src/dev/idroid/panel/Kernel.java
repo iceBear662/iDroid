@@ -98,15 +98,13 @@ final class Kernel {
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
             if ((current == Device.PHONE || current == Device.MAC) && video == null)
                 video = VideoDecoderLink.reattach(home(c), current == Device.MAC);
-            if (current.ios()) {
+            if (current.wifiBridge()) {
                 final int reattachBoot;
                 synchronized (bootLock) {
                     reattachBoot = ++generation;
                 }
                 WifiLink.start(c);
                 watchReattached(c.getApplicationContext(), reattachBoot);
-            } else if (current == Device.MAC) {
-                WifiLink.start(c);
             }
             return State.RUNNING;
         }
