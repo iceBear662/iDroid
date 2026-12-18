@@ -287,6 +287,21 @@ static void test_extension_table_and_policy() {
         sb::should_deny_path(mac_ctx,
             "/Users/mobile/Library/Containers/com.apple.weather.widget/Data/SystemData/com.apple.chrono2/w",
             false));
+  // Wallpaper extensions read the wallpaper agent's per-extension cache across containers.
+  const char* wallpaper_cache =
+      "/Users/mobile/Library/Containers/com.apple.wallpaper.agent/Data/Library/Caches/com.apple.wallpaper.caches/extension-com.apple.wallpaper.extension.image";
+  check("macOS shared wallpaper cache read allowed",
+        !sb::should_deny_path(mac_ctx, wallpaper_cache, false));
+  check("macOS shared wallpaper cache write denied",
+        sb::should_deny_path(mac_ctx, wallpaper_cache, true));
+  check("macOS wallpaper cache lookalike still denied",
+        sb::should_deny_path(mac_ctx,
+            "/Users/mobile/Library/Containers/com.apple.wallpaper.agent/Data/Library/Caches/com.apple.wallpaper.caches2/x",
+            false));
+  check("macOS unrelated cache in wallpaper agent still denied",
+        sb::should_deny_path(mac_ctx,
+            "/Users/mobile/Library/Containers/com.apple.wallpaper.agent/Data/Library/Caches/other/x",
+            false));
 
   // Table exhaustion and slot reuse.
   int64_t handles[sb::kMaxExtensions];

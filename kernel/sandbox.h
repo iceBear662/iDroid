@@ -372,6 +372,26 @@ inline bool is_shared_chrono_data(const char* guest_path) {
   return strncmp(inside, kChrono, n) == 0 && (inside[n] == '\0' || inside[n] == '/');
 }
 
+// WallpaperImageExtension and the other wallpaper extensions read the wallpaper
+// agent's per-extension cache from the agent's container. It is a read-only system
+// cache, not an app's private Data.
+inline bool is_shared_wallpaper_cache(const char* guest_path) {
+  char norm[kMaxSubjectLen];
+  if (!normalize_guest_path(guest_path, norm, sizeof norm)) return false;
+  char root[kMaxPathLen];
+  if (!extract_app_container_root(norm, root, sizeof root)) return false;
+  const char* inside = norm + strlen(root);
+  static constexpr char kCache[] = "/Data/Library/Caches/com.apple.wallpaper.caches";
+  const size_t n = sizeof kCache - 1;
+  return strncmp(inside, kCache, n) == 0 && (inside[n] == '\0' || inside[n] == '/');
+}
+
+// Framework data shared with system UI across app containers. Only reads are
+// exempted; writes and all other cross-container accesses remain isolated.
+inline bool is_shared_container_data(const char* guest_path) {
+  return is_shared_chrono_data(guest_path) || is_shared_wallpaper_cache(guest_path);
+}
+
 inline bool is_protected_keychain_path(const char* canonical_guest_path) {
   return path_within(canonical_guest_path, "/private/var/Keychains") ||
          path_within(canonical_guest_path, "/private/var/keybags");
@@ -520,7 +540,7 @@ inline bool target_requires_extension(const char* self_container, const char* gu
 // or /private/var/{Keychains,keybags} unless covered by a consumed sandbox extension.
 inline bool should_deny_path(const PolicyContext& ctx, const char* guest_path, bool need_write) {
   if (ctx.euid == 0 || ctx.bypass_entitlement) return false;
-  if (!need_write && is_shared_chrono_data(guest_path)) return false;
+  if (!need_write && is_shared_container_data(guest_path)) return false;
   char norm[kMaxSubjectLen];
   if (!target_requires_extension(ctx.self_container, guest_path, norm, sizeof norm)) return false;
   if (ctx.extensions && ctx.extensions->allows(norm, need_write)) return false;
