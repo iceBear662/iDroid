@@ -50,7 +50,6 @@ def stage(d, build_root=ROOT/'build'):
         (res/f'ic_launcher_{icon}.xml').write_text(ICON)
     java = d/'app/src/dev/idroid/panel'
     shutil.copy2(ROOT/'scripts/pad4pro/BootAnimation.java.in',java/'BootAnimation.java')
-    shutil.copy2(ROOT/'scripts/pad4pro/MacUnicodeHex.java.in',java/'MacUnicodeHex.java')
     # Do not register an alternate IPA share target or handle external imports.
     manifest = d/'app/AndroidManifest.xml'
     s = manifest.read_text()
@@ -93,45 +92,12 @@ def stage(d, build_root=ROOT/'build'):
     # ColorOS forces its secure keyboard for VISIBLE_PASSWORD, and NO_SUGGESTIONS makes
     # suggestion-driven IME languages such as Chinese unavailable. Use an ordinary text field.
     replace(java/'MacControls.java',
-            '''            outAttrs.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            '''            outAttrs.inputType = composing ? InputType.TYPE_CLASS_TEXT :
+                    InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
                     | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
 ''',
-            '''            outAttrs.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_NORMAL;
-''')
-    # Forward non-ASCII IME commits through macOS Unicode Hex Input, which the guest selects.
-    replace(java/'MacControls.java',
-            '''    private void typeText(CharSequence text) {
-        for (int i = 0; i < text.length(); i++) typeChar(text.charAt(i));
-    }
-
-''',
-            '''    private void typeText(CharSequence text) {
-        for (int i = 0; i < text.length(); ) {
-            int codePoint = Character.codePointAt(text, i);
-            i += Character.charCount(codePoint);
-            if (codePoint <= 0x7F) typeChar((char) codePoint);
-            else typeUnicodeHex(codePoint);
-        }
-    }
-
-    /**
-     * macOS Unicode Hex Input: hold Option while typing four hex digits for each UTF-16
-     * code unit. The guest must have selected that input source.
-     */
-    private void typeUnicodeHex(int codePoint) {
-        int[] units = MacUnicodeHex.utf16Units(codePoint);
-        releaseLatchedModifiers();
-        sendHid(HID_LALT, true);
-        for (int unit : units) {
-            for (int shift = 12; shift >= 0; shift -= 4) {
-                int usage = MacUnicodeHex.hexUsage((unit >> shift) & 0xF);
-                sendHid(usage, true);
-                sendHid(usage, false);
-            }
-        }
-        sendHid(HID_LALT, false);
-    }
-
+            '''            outAttrs.inputType = composing ? InputType.TYPE_CLASS_TEXT :
+                    InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_NORMAL;
 ''')
     apk = d/'scripts/build-apk.sh'
     s = apk.read_text()
