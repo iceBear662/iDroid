@@ -1114,6 +1114,59 @@ static void test_quarantine_container(const std::string& top) {
   darwin::g_macos_ssv = was_mac;
 }
 
+// Safari-downloaded .dmg files get QTN_FLAG_USER_APPROVED (0x40) while other files and
+// other downloaders' records stay unchanged.
+static void test_quarantine_safari_dmg(const std::string& top) {
+  const std::string root = top + "/root";
+  path::set_root(root.c_str());
+  std::string dir = root;
+  for (const char* part : {"/Users", "/u", "/Downloads"}) {
+    dir += part;
+    if (mkdir(dir.c_str(), 0755) && errno != EEXIST) fatal("mkdir %s: %s", dir.c_str(), strerror(errno));
+  }
+  put_file(dir + "/Safari.dmg", 1);
+  put_file(dir + "/Safari.iso", 1);
+  put_file(dir + "/Firefox.dmg", 1);
+  const bool was_mac = darwin::g_macos_ssv;
+  darwin::g_macos_ssv = true;
+  const auto path = [](const char* name) {
+    static char keep[256];
+    snprintf(keep, sizeof keep, "/Users/u/Downloads/%s", name);
+    return keep;
+  };
+  auto write_record = [](const char* guest_path, char* wire) {
+    uint64_t args[] = {reinterpret_cast<uint64_t>(guest_path), strlen(wire) + 1,
+                       reinterpret_cast<uint64_t>(wire)};
+    return trap::quarantine_file(81, reinterpret_cast<uint64_t>(args)).err;
+  };
+  auto read_record = [](const char* guest_path, char* out, uint64_t* size) {
+    uint64_t args[] = {reinterpret_cast<uint64_t>(guest_path), reinterpret_cast<uint64_t>(size),
+                       reinterpret_cast<uint64_t>(out)};
+    return trap::quarantine_file(80, reinterpret_cast<uint64_t>(args)).err;
+  };
+  auto unchanged = [&](const char* name, const char* record) {
+    char wire[128];
+    snprintf(wire, sizeof wire, "%s", record);
+    char out[128] = {};
+    uint64_t size = sizeof out;
+    if (write_record(path(name), wire) || read_record(path(name), out, &size)) return false;
+    return size == strlen(record) + 1 && !memcmp(out, record, size);
+  };
+  char safari[] = "q/0003;00000000;Safari;";
+  check(!write_record(path("Safari.dmg"), safari), "write Safari disk-image quarantine record");
+  char out[128] = {};
+  uint64_t size = sizeof out;
+  check(!read_record(path("Safari.dmg"), out, &size) &&
+            size == sizeof("q/0043;00000000;Safari;") &&
+            !strcmp(out, "q/0043;00000000;Safari;"),
+        "Safari .dmg quarantine is marked user-approved");
+  check(unchanged("Safari.iso", "q/0003;00000000;Safari;"),
+        "Safari non-dmg quarantine stays unchanged");
+  check(unchanged("Firefox.dmg", "q/0003;00000000;Firefox;"),
+        "another downloader's .dmg quarantine stays unchanged");
+  darwin::g_macos_ssv = was_mac;
+}
+
 int main() {
   shm::init();
   proc::init_first(getpid());  // the guest's process table: in_use looks at it
@@ -1142,6 +1195,7 @@ int main() {
   test_indeterminate_owner(top);
   test_eject_open_directory(top);
   test_quarantine_container(top);
+  test_quarantine_safari_dmg(top);
   std::string rm = std::string("rm -rf '") + top + "'";
   if (system(rm.c_str()) != 0) {}
 

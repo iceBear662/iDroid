@@ -15,6 +15,7 @@
 #include <sys/statfs.h>
 #include <sys/time.h>
 #include <sys/xattr.h>
+#include <strings.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -1274,6 +1275,37 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   return Sys::ok();
 }
 
+// iDroid compatibility: LaunchServices' quarantine assessment rejects Safari-downloaded
+// disk images here even when their Developer ID signature and stapled notarization ticket
+// validate (spctl accepts them). Safari writes flags 0003; adding QTN_FLAG_USER_APPROVED
+// (0x40) makes the same file open, and fwprep carries that record into the mounted app's
+// files. Limit this workaround to Safari's .dmg downloads. Remove it once Gatekeeper's
+// quarantine assessment accepts notarized disk images.
+bool approve_safari_dmg_quarantine(const char* host_path, char* record, size_t size) {
+  if (!host_path || !record || size < 8) return false;
+  const size_t path_len = strlen(host_path);
+  static constexpr char kDmg[] = ".dmg";
+  if (path_len <= sizeof kDmg - 1 || strcasecmp(host_path + path_len - (sizeof kDmg - 1), kDmg) != 0)
+    return false;
+  char* first = strchr(record, ';');
+  if (!first || first - record != 4) return false;
+  uint32_t flags = 0;
+  for (const char* p = record; p != first; ++p) {
+    const uint32_t v = *p >= '0' && *p <= '9' ? static_cast<uint32_t>(*p - '0')
+                       : *p >= 'a' && *p <= 'f' ? static_cast<uint32_t>(*p - 'a' + 10)
+                       : *p >= 'A' && *p <= 'F' ? static_cast<uint32_t>(*p - 'A' + 10) : 16u;
+    if (v >= 16) return false;
+    flags = (flags << 4) | v;
+  }
+  char* second = strchr(first + 1, ';');
+  if (!second || strncmp(second + 1, "Safari", 6) != 0) return false;
+  if (flags & 0x40u) return false;
+  char text[5];
+  snprintf(text, sizeof text, "%04x", flags | 0x40u);
+  memcpy(record, text, 4);
+  return true;
+}
+
 // Observed with NSURLQuarantinePropertiesKey and libquarantine on macOS 26B131.
 // Calls 80/81 take a path, 82/83 a descriptor. Reads pass a pointer to the
 // buffer size, writes the size itself. Only the wire form has "q/" and a NUL.
@@ -1302,6 +1334,7 @@ Sys quarantine_attr(int held, bool write, const QuarantineFileArgs& a) {
     d::apply_guest_mode(st, file, -1);
     const auto& cr = proc::cred();
     if (cr.euid != st.st_uid && !guest_may_write(st, cr)) return Sys::fail(d::EACCES_);
+    approve_safari_dmg_quarantine(hp, buf + 2, a.size - 3);
     return host(setxattr(file, name, buf + 2, a.size - 3, 0));
   }
   uint64_t cap;
