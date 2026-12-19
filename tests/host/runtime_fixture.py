@@ -10,6 +10,7 @@ kernel = Path(__file__).resolve().parents[2] / "kernel"
 s = (kernel / "proc.cpp").read_text()
 code = r"""
 #include <cassert>
+#include <initializer_list>
 #include <atomic>
 #include <unistd.h>
 #include <fcntl.h>
@@ -92,6 +93,33 @@ int main() {
   assert(fcntl(p[0], F_GETFD) == FD_CLOEXEC);
   char c;
   assert(recv(a[0], &c, 1, MSG_DONTWAIT) == 0);
+  int x[2], y[2];
+  assert(!socketpair(AF_UNIX, SOCK_DGRAM, 0, x));
+  assert(!socketpair(AF_UNIX, SOCK_DGRAM, 0, y));
+  int alias = dup(x[0]);
+  mark(x[0]); mark(alias);
+  struct stat old{}, next{};
+  assert(!fstat(x[0],&old) && !fstat(y[0],&next));
+  for (int fd : {x[0], alias}) {
+    assert(dup2(y[0],fd)==fd && !fcntl(fd,F_SETFD,FD_CLOEXEC));
+    converted_socket(fd,old.st_ino,next.st_ino);
+  }
+  assert(!fcntl(y[0],F_SETFD,FD_CLOEXEC));
+  converted_socket(y[0],old.st_ino,next.st_ino);
+  close_exec_pipes();
+  assert(fcntl(x[0],F_GETFD)==-1 && fcntl(alias,F_GETFD)==-1);
+  assert(fcntl(y[0],F_GETFD)==FD_CLOEXEC);
+  static idroid::UsageBucket buckets[1024]{};
+  for (int i=0;i<1000;i++) {
+    for (int tid : {20,4116,33,1045,2070,3095}) {
+      auto& b=buckets[idroid::usage_bucket(tid)];
+      assert(b.sample(tid,tid,1000+i*200000,1000+i*100000)==(i ? 500 : 0));
+    }
+  }
+  auto& bucket=buckets[idroid::usage_bucket(20)];
+  bucket.busy.test_and_set();
+  bucket.after_fork();
+  assert(bucket.sample(20,20,1000,0)==0 && bucket.sample(20,20,201000,100000)==500);
   idroid::ThreadUsage t;
   assert(t.sample(1, 3, 1000, 1000) == 0);
   assert(t.sample(1, 3, 101000, 41000) == 400);
@@ -110,4 +138,4 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(shlex.split(os.getenv("CXX", "c++")) + [
         "-std=c++20", "-I", kernel, src, "-o", exe], check=True)
     subprocess.run([exe], timeout=10, check=True)
-print("PASS socket EOF, pipe, fd reuse, inheritance, CPU sampling, VM accounting")
+print("PASS socket conversion, 6000 CPU samples, fork reset, socket EOF, pipe, fd reuse, inheritance, CPU sampling, VM accounting")

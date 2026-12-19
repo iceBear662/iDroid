@@ -212,6 +212,7 @@ int spawn_state(const GuestState&, uint32_t) { return EAGAIN; }
 }  // namespace threads
 
 namespace proc {
+uint64_t observe_footprint(int32_t, int32_t, uint64_t bytes) { return bytes; }
 int32_t self_pid() { return getpid(); }
 void stay_if_ending() {}
 int32_t asid_of_pid(int32_t) { return 100000; }

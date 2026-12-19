@@ -15,6 +15,8 @@ def part(name, start, end):
 src = r"""
 #include <algorithm>
 #include <atomic>
+#include <thread>
+#include <unistd.h>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -100,7 +102,7 @@ void activate(int i) { ++wakes; g_knotes[i].active=true; }
 void active_list_remove(int) {}
 """
 src += r"""
-struct Proc { bool used, exited, pressure_watched; };
+struct Proc { bool used, exited, pressure_watched; int host_pid=90; uint64_t observed_peak=0; };
 namespace shm { struct Hold { explicit Hold(int) {} }; }
 struct Table {
   int lock=0;
@@ -121,6 +123,27 @@ src += part("proc.h","struct ShedLevels {","ShedLevels shed_levels(")
 src += part("proc.cpp","ShedLevels shed_levels(", "int shed_tier(")
 src += part("proc.cpp","int shed_budget(", "namespace {")
 src += part("kevent.cpp", "void pressure_apply(", "// Brings process")
+src += r"""
+int self_pid() {return 8;}
+Proc* by_pid(int pid) { return pid==7 ? &self() : nullptr; }
+"""
+src += part("proc.cpp","uint64_t observe_footprint(", "int32_t host_pid_of(")
+src += r"""
+namespace proc { int memorystatus_level(){return table.pressure.load().level;} using ::pressure_note; }
+bool deliver(unsigned& flags) {
+  constexpr int i=0;
+  auto& k=g_knotes[0];
+  struct Event { unsigned fflags=0; } event,*out=&event;
+  constexpr int EVFILT_MEMORYSTATUS=-14;
+  switch(EVFILT_MEMORYSTATUS) {
+"""
+src += part("kevent.cpp", "    case EVFILT_MEMORYSTATUS: {\n      // The process watcher", "    case EVFILT_SIGNAL: {")
+src += r"""
+  }
+  flags=event.fflags;
+  return true;
+}
+"""
 src += r"""
 int main() {
   uint64_t a[3]={16384,16384,17};
@@ -174,6 +197,28 @@ int main() {
   assert(shed_budget(16000000,4000000,8000000,0,20)==4);
   assert(shed_budget(16000000,900000,0,0,0)==16);
   assert(shed_levels(7594836).ondemand_pct==17);
+  unsigned flags=0;
+  k.kev.fflags=2;
+  publish_pressure({20,false}); pressure_apply(0,2);
+  publish_pressure({80,false});
+  assert(!deliver(flags) && !k.active && !k.p_pending);
+  publish_pressure({20,false}); pressure_apply(0,2);
+  assert(deliver(flags) && flags==2);
+  k.kev.fflags=7;
+  publish_pressure({10,false}); pressure_apply(0,4);
+  publish_pressure({80,false});
+  assert(deliver(flags) && flags==1);
+  assert(observe_footprint(7,90,140)==140);
+  assert(observe_footprint(7,90,100)==140);
+  assert(observe_footprint(7,91,200)==200 && self().observed_peak==140);
+  self()={true,false,false};
+  assert(observe_footprint(7,90,80)==80);
+  std::thread workers[4];
+  for (unsigned i=0;i<4;i++) workers[i]=std::thread([i] {
+    for (unsigned j=0;j<10000;j++) assert(observe_footprint(8,getpid(),4*j+i)>=4*j+i);
+  });
+  for (auto& w:workers) w.join();
+  assert(observe_footprint(8,getpid(),0)==39999);
   MemoryPressure p{30,false};
   assert(p.sample(100,-1).incomplete && p.sample(100,-1).level==30);
 }
@@ -185,4 +230,4 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(shlex.split(os.getenv("CXX", "c++")) + [
         "-std=c++20", cpp, "-o", exe], check=True)
     subprocess.run([exe], check=True, timeout=10)
-print("PASS pressure transitions, xattr lookup, sandbox path errors, sync dispatch")
+print("PASS 40000 concurrent peak updates, recovery-before-scan, lifetime peak, PID reuse, pressure transitions, xattr lookup, sandbox path errors, sync dispatch")

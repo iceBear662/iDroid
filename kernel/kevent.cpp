@@ -1629,11 +1629,20 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       }
       break;
     }
-    case EVFILT_MEMORYSTATUS:
-      out->fflags = k.p_pending;
+    case EVFILT_MEMORYSTATUS: {
+      // The process watcher may still be asleep after a recovery. Validate
+      // against the published state without activating a second worker.
+      uint32_t current = proc::pressure_note(proc::memorystatus_level());
+      k.sig_total = current;
+      out->fflags = current & k.kev.fflags;
       k.p_pending = 0;
       k.active = false;
+      if (!out->fflags) {
+        active_list_remove(i);
+        return false;
+      }
       break;
+    }
     case EVFILT_SIGNAL: {
       // XNU: the number of signals posted since the last delivery, then reset (EV_CLEAR). Read
       // here, not only from the note's pending count, so a signal posted meanwhile is not lost.

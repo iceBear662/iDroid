@@ -354,6 +354,13 @@ void test_pressure_transitions() {
   level(25); expect(1);
   change(EV_ADD, 2);
   level(20); level(30); expect(0);
+  level(20);
+  {
+    KevHold h;
+    proc::test_pressure = {80, false};  // recovery published, watcher has not scanned
+  }
+  expect(0);
+  check_active_invariants(kq_slot_of(fd), 0, "pressure: stale warning drained");
   change(EV_DISABLE, 0);
   level(20); expect(0);
   change(EV_ENABLE, 0); expect(2);

@@ -701,7 +701,8 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
       put64(144, parts.footprint());  // phys_footprint
       put64(152, vm::kGuestLo);   // min_address
       put64(160, vm::guest_hi()); // max_address
-      put64(168, rss_peak > parts.footprint() ? rss_peak : parts.footprint());  // estimated peak
+      put64(168, proc::observe_footprint(hpid > 0 ? pid : proc::self_pid(),
+                                        hpid > 0 ? hpid : getpid(), parts.footprint()));
       put64(336, remaining);      // limit_bytes_remaining
       uint32_t n = cap < 93 ? cap : 93;
       memcpy(out, raw, n * 4);

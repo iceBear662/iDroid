@@ -4079,6 +4079,9 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
         enum class WaitOutcome { kRetry, kInterrupted, kTimedOut };
         WaitOutcome outcome = WaitOutcome::kRetry;
         {
+          // Handing work off can take time. Charge it to the original
+          // deadline and recheck signals after the scheduler returns.
+          threads::BlockingGuard blocking;
           ThreadHost* th = c.th;
           struct WaitGuard {
             Port* p;
@@ -4100,7 +4103,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
             }
             if (outcome == WaitOutcome::kRetry) {
               bool interrupted = false;
-              bool woke = shm::wait(&waitp->send_seq, sseq, left_ns, &interrupted);
+              bool woke = shm::wait_raw(&waitp->send_seq, sseq, left_ns, &interrupted);
               if (thread_ending() || interrupted || (th && guest_signal_has_pending(th)))
                 outcome = WaitOutcome::kInterrupted;
               else if (!woke)

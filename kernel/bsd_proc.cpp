@@ -630,6 +630,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
         usage[8] = m.resident;
         usage[9] = m.footprint();
       }
+      uint64_t peak = proc::observe_footprint(pid, hp, usage[9]);
       usage[10] = proc::start_abstime_of(pid);  // ri_proc_start_abstime
       if (flavor >= 2) {
         auto io = proc::disk_io(hp);
@@ -642,7 +643,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           usage[20] = u + s;  // ri_cpu_time_qos_default
           if (flavor >= 4) {
             usage[29] = io.written;    // ri_logical_writes
-            usage[30] = m.peak;        // ri_lifetime_max_phys_footprint
+            usage[30] = peak;          // ri_lifetime_max_phys_footprint
             usage[33] = (u + s) * 40;  // ri_billed_energy (nanojoules)
           }
         }

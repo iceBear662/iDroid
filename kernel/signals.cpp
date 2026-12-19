@@ -846,7 +846,7 @@ void set_dispatchqueue_offset(uint64_t off) {
   __atomic_store_n(&g_dispatchqueue_offset, off, __ATOMIC_RELAXED);
 }
 
-static ThreadUsage g_usage[4096]{};
+static UsageBucket g_usage[1024]{};
 
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count) {
   if (!out || !count) return 4;
@@ -930,7 +930,7 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
   timespec now{};
   if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
     uint64_t us = static_cast<uint64_t>(now.tv_sec) * 1000000 + now.tv_nsec / 1000;
-    usage = g_usage[static_cast<uint32_t>(host_tid) % 4096].sample(
+    usage = g_usage[usage_bucket(host_tid)].sample(
         identity, host_tid, us, user_us + sys_us);
   }
 
@@ -2149,10 +2149,7 @@ void guest_signals_reset_default(uint32_t dmask) {
 
 void guest_signals_on_fork(ThreadHost* th) {
   // Only this thread survived. A copied sampler may have been busy at fork.
-  for (auto& sample : g_usage) {
-    if (sample.wall) sample.wall = 0;
-    if (sample.busy.test(std::memory_order_relaxed)) sample.busy.clear(std::memory_order_relaxed);
-  }
+  for (auto& bucket : g_usage) bucket.after_fork();
   g_sigact_lock.store(0, std::memory_order_relaxed);
   __atomic_store_n(&g_pending_guest_sigs, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&g_need_reap_children, 0, __ATOMIC_RELAXED);

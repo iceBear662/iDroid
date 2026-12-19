@@ -1691,6 +1691,13 @@ int lo_convert(int fd, uint32_t port) {
     close(s);
     return d::err(e);
   }
+  struct stat replacement{};
+  if (fstat(s, &replacement) < 0) {
+    int e = errno;
+    unlink(un.sun_path);
+    close(s);
+    return d::err(e);
+  }
   g_lo_peers[bound] = 0;
   g_has_loopback = true;
   aliases.insert(aliases.begin(), fd);
@@ -1709,6 +1716,8 @@ int lo_convert(int fd, uint32_t port) {
       close(s);
       return d::err(e);
     }
+    if (flags & FD_CLOEXEC)
+      proc::converted_socket(aliases[i], old.st_ino, replacement.st_ino);
     kevent::fd_replaced(aliases[i]);
   }
   close(s);

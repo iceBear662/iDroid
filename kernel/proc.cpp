@@ -136,6 +136,7 @@ struct DyldInfo {
 
 struct Proc {
   DyldInfo dyld;
+  uint64_t observed_peak;  // atomic max, reset on slot allocation
   bool used;
   bool exited;
   bool cleanup_pending;  // collected, invisible to lookup, slot reserved until task_destroy returns
@@ -847,6 +848,15 @@ void mark_exec_pipe(int fd) {
   exec_pipes[fd].store(st.st_ino);
   int end = exec_pipe_end.load();
   while (end <= fd && !exec_pipe_end.compare_exchange_weak(end, fd + 1)) {}
+}
+
+// Transfer only an existing guest request on a successful network conversion.
+// An arbitrary dup2 replacement or an internal CLOEXEC socket is not a request.
+void converted_socket(int fd, uint64_t old_inode, uint64_t new_inode) {
+  if (fd < 0 || fd >= static_cast<int>(fileport::kOpenFiles) || !old_inode || !new_inode) return;
+  if (exec_types[fd].load() != S_IFSOCK) return;
+  ino_t expected = old_inode;
+  exec_pipes[fd].compare_exchange_strong(expected, static_cast<ino_t>(new_inode));
 }
 
 static void close_exec_pipes() {
@@ -3120,6 +3130,23 @@ DiskIO disk_io(int host_pid) {
   }
   fclose(f);
   return io;
+}
+
+// RSS high water includes shared file pages. Keep a separate sampled
+// anonymous+swap high water for the lifetime of the observed guest.
+uint64_t observe_footprint(int32_t pid, int32_t host, uint64_t bytes) {
+  auto update = [bytes](Proc& p) {
+    uint64_t old = __atomic_load_n(&p.observed_peak, __ATOMIC_RELAXED);
+    while (old < bytes && !__atomic_compare_exchange_n(&p.observed_peak, &old, bytes, true,
+                                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    return old > bytes ? old : bytes;
+  };
+  // A live caller owns its slot. Remote queries must pin the slot against reuse.
+  if (pid == self_pid() && host == getpid()) return update(self());
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited || p->host_pid != host) return bytes;
+  return update(*p);
 }
 
 int32_t host_pid_of(int32_t pid) {

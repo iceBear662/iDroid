@@ -21,6 +21,8 @@ void init_first(int32_t pid);
 
 // Remember explicit guest close-on-exec requests for pipes and sockets only.
 void mark_exec_pipe(int fd);
+void converted_socket(int fd, uint64_t old_inode, uint64_t new_inode);
+uint64_t observe_footprint(int32_t pid, int32_t host, uint64_t bytes);
 int32_t self_pid();
 
 // Private file-table helpers have no guest PID. Pair every successful

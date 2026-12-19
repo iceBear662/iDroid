@@ -119,6 +119,7 @@ namespace identity {
 bool ios() { return false; }
 }  // namespace identity
 namespace proc {
+void converted_socket(int, uint64_t, uint64_t) {}
 void* shared_slot(const char* name, size_t size) {
   // The first listener binds before fork, as the kernel creates its shared slots before fork.
   static void* slot = mmap(nullptr, sizeof(shm::Lock), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
