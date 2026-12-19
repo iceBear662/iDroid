@@ -112,7 +112,12 @@ bool surface_ram(int* fd, uint64_t* size) {
   *size = g_ram_size;
   return true;
 }
-bool surface_gone(uint32_t) { return true; }
+uint32_t delayed_id = 0, probed_id = 0;
+bool surface_gone(uint32_t id, bool probe) {
+  if (id != delayed_id) return true;
+  if (probe) probed_id = id;
+  return probe;
+}
 void surface_lock(uint32_t, bool) {}
 }  // namespace gpu
 }  // namespace idroid
@@ -1760,7 +1765,19 @@ int main() {
           const uint64_t rel_kv[6] = {kv_id};
           const uint64_t rel_ram[6] = {ram_id};
           iosurface::trap(5, rel_kv);
+          uint64_t at = 0, len = 0;
+          check(iosurface::pages_for_gpu(ram_id, ram_pixels, ram_alloc, &at, &len), "mark retiring GPU surface");
+          gpu::delayed_id = ram_id;
           iosurface::trap(5, rel_ram);
+          std::vector<uint8_t> retry;
+          check(iosurface::method(0, {}, "", &p, out, retry) == 0 && gpu::probed_id == ram_id,
+                "a later create retries a delayed GPU release");
+          if (retry.size() >= 0x1c) {
+            uint32_t next = 0;
+            memcpy(&next, retry.data() + 0x18, 4);
+            const uint64_t rel_next[6] = {next};
+            iosurface::trap(5, rel_next);
+          }
         }
         gpu::g_ram_fd = -1;
         gpu::g_ram_size = 0;

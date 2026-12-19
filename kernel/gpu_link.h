@@ -85,6 +85,7 @@ enum Op : uint32_t {
   kSurfaceLock = 13,
   // The surface in[0] is gone from every process: returns once no block names its pages, so
   // they may be another surface's. kIOReturnTimeout where one still does. Of no client.
+  // Optional in[1] == 1 checks once without waiting for GPU holders.
   kSurfaceGone = 14,
 
   // One wait, one present and one release, in order. in[0..2] as kPresent,

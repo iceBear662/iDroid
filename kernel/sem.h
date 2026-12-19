@@ -9,12 +9,13 @@
 namespace idroid::sem {
 
 // Takes one from *value, sleeping while it is zero (sem_wait).
-void wait(std::atomic<uint32_t>* value);
+// A pending guest interruption returns EINTR without consuming a token.
+int wait(std::atomic<uint32_t>* value, bool (*interrupted)() = nullptr);
 
 // Takes one if *value is not zero; darwin::EAGAIN_ when it is (sem_trywait).
 int trywait(std::atomic<uint32_t>* value);
 
-// Adds one and wakes the waiters (sem_post).
+// Adds one and wakes one waiter (sem_post).
 void post(std::atomic<uint32_t>* value);
 
 }  // namespace idroid::sem

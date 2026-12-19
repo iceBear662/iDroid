@@ -95,6 +95,9 @@ void park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
 void sync_worker_port(ThreadHost* th, Worker* w);
 
+// Non-negative counts host threads between creation and live registration.
+// -1 closes admission while exec obtains acknowledgements and resets queues.
+std::atomic<int> g_starting{0};
 void* host_thread_main(void* arg) {
   Start s = *static_cast<Start*>(arg);
   delete static_cast<Start*>(arg);
@@ -103,6 +106,7 @@ void* host_thread_main(void* arg) {
   th->pthread_made = !s.whole_state;
   th->thread_port_key = s.port_key;
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
+  g_starting.fetch_sub(1);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
   // A thread made by a background worker has its niceness: a plain thread starts at the
   // process's own (a worker's is set as it takes its work).
@@ -137,9 +141,21 @@ void* host_thread_main(void* arg) {
   const bool hold = s.suspended && thread_registered(th);
   if (hold) __atomic_store_n(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
   if (s.ready) sem_post(s.ready);
-  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;)
+  for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;) {
+    exec_checkpoint();
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
+  }
   idroid_enter_guest_regs(&s.regs.x[0]);
+}
+
+int start_guest_host(pthread_t* thread, pthread_attr_t* attr, Start* start) {
+  int count = g_starting.load();
+  do {
+    if (count < 0) return EAGAIN;
+  } while (!g_starting.compare_exchange_weak(count, count + 1));
+  int err = create_host_thread(thread, attr, host_thread_main, start);
+  if (err) g_starting.fetch_sub(1);
+  return err;
 }
 
 // ---- workqueue ------------------------------------------------------------------
@@ -156,9 +172,16 @@ struct Worker {
   uint64_t map_size = 0;
   uint32_t port;
   uint64_t port_key = 0;
-  std::atomic<int> wake{0};
+  enum { kIdle = 0, kAssigned = 1, kParking = 2 };
+  std::atomic<int> wake{kIdle};
   Request req{};
   Worker* next_idle = nullptr;
+  Worker* next_all = nullptr;
+  // One pool reference plus any handoff that is still flushing after unlock.
+  std::atomic<unsigned> refs{1};
+  void release() {
+    if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+  }
   uint64_t serving_wl = 0;
   bool constrained = false;  // counted in g_constrained while it runs its request
   bool blocked = false;      // temporarily outside g_active_constrained while in BlockingGuard
@@ -171,11 +194,14 @@ struct WakeBatch {
   int count = 0;
 
   static void wake_one(Worker* w) {
-    w->wake.store(1, std::memory_order_release);
-    futex(&w->wake, FUTEX_WAKE_PRIVATE, 1);
+    // Publish req even if the worker has not reached the sleep handshake.
+    if (w->wake.exchange(Worker::kAssigned, std::memory_order_release) == Worker::kParking)
+      futex(&w->wake, FUTEX_WAKE_PRIVATE, 1);
+    w->release();
   }
 
   void push(Worker* w) {
+    w->refs.fetch_add(1, std::memory_order_relaxed);
     if (count < 64) workers[count++] = w;
     else wake_one(w);
   }
@@ -188,6 +214,7 @@ struct WakeBatch {
 
 Lock g_wq_lock;
 Worker* g_idle = nullptr;
+Worker* g_workers = nullptr;  // under g_wq_lock, includes active workers
 constexpr int kMaxWorkers = 4096;
 int g_nworkers = 0;
 
@@ -322,14 +349,34 @@ Worker* new_worker() {
   uint64_t base = 0x170000000ull;
   if (g_nworkers >= kMaxWorkers) return nullptr;
   if (vm::map_anon(&base, size, 0, 1 /*ANYWHERE*/, 3) != 0) return nullptr;
-  vm::protect(base, vm::kPage, 0);  // guard
-  auto* w = new Worker;
+  auto* w = new (std::nothrow) Worker;
+  if (!w || vm::protect(base, vm::kPage, 0) != 0 ||
+      !(w->port = ipc::try_thread_port(&w->port_key))) {
+    delete w;
+    vm::deallocate(base, size);
+    return nullptr;
+  }
   w->stack_base = base;
   w->map_size = size;
-  w->port = ipc::kobject_port(mig::Kobj::kThread, 0);
-  w->port_key = ipc::kobject_key(w->port, mig::Kobj::kThread);
+  w->next_all = g_workers;
+  g_workers = w;
   ++g_nworkers;
   return w;
+}
+
+void retry_event_worker();
+
+// Keep the reservation paired with real queued work. A returning worker
+// can consume it before the timer runs, including after the very first
+// worker failed to start and no other worker could have made progress.
+void defer_failed_event(const Request& rq) {
+  if (!(rq.upcall_flags & kFlagKevent)) return;
+  if (!g_event_overflow.push(g_pending, rq)) {
+    logf("ikernel: workqueue: duplicate workloop reservation on retry");
+    return;
+  }
+  publish_pending();
+  kevent::retry_worker_later(retry_event_worker);
 }
 
 // Called with g_wq_lock held: hands the request to an idle worker (queued into `batch` to
@@ -379,13 +426,16 @@ void start_worker(const Request& rq, WakeBatch* batch) {
       --g_constrained;
       g_active_constrained.fetch_sub(1, std::memory_order_seq_cst);
     }
+    defer_failed_event(rq);
     logf("ikernel: workqueue: no worker available");
     return;
   }
   const uint32_t init_port = w->port;
-  auto* s = new Start{{}, init_port, w->port_key};
-  s->kevent_flags = rq.upcall_flags;
-  s->worker = w;
+  auto* s = new (std::nothrow) Start{{}, init_port, w->port_key};
+  if (s) {
+    s->kevent_flags = rq.upcall_flags;
+    s->worker = w;
+  }
   w->constrained = constrained;
   w->blocked = false;
   w->req = rq;
@@ -395,11 +445,13 @@ void start_worker(const Request& rq, WakeBatch* batch) {
   pthread_attr_setstacksize(&attr, 64 * 1024);
   pthread_t t;
   int create_err = 0;
-  if (g_fail_worker_create_count > 0) {
+  if (!s) {
+    create_err = ENOMEM;
+  } else if (g_fail_worker_create_count > 0) {
     --g_fail_worker_create_count;
     create_err = EAGAIN;
   } else {
-    create_err = create_host_thread(&t, &attr, host_thread_main, s);
+    create_err = start_guest_host(&t, &attr, s);
   }
   if (create_err != 0) {
     delete s;
@@ -411,13 +463,33 @@ void start_worker(const Request& rq, WakeBatch* batch) {
     ipc::port_deallocate(w->port);
     vm::deallocate(w->stack_base, w->map_size);
     --g_nworkers;
-    delete w;
+    g_workers = w->next_all;  // newest, still under the creation lock
+    w->release();
+    defer_failed_event(rq);
     logf("ikernel: workqueue: thread failed");
     pthread_attr_destroy(&attr);
     return;
   }
   pthread_attr_destroy(&attr);
   ILOG(kTrap, "  workq: new worker port %#x flags %#x", init_port, rq.upcall_flags);
+}
+
+void retry_event_worker() {
+  WakeBatch batch;
+  {
+    Hold h(g_wq_lock);
+    if (!g_idle && g_nworkers >= kMaxThreads) return;  // returning workers drain it
+    Request rq;
+    // Leave constrained work to normal admission. Respect the existing
+    // order of eligible overcommit and event requests.
+    bool found = g_event_overflow.pop(g_pending, false, rq, g_kevent_requested);
+    publish_pending();
+    if (!found) return;
+    start_worker(rq, &batch);
+    if (g_pending.size() > g_pending.limited_count() || g_event_overflow.size())
+      kevent::retry_worker_later(retry_event_worker);
+  }
+  batch.flush();
 }
 
 // Ensures a workqueue worker still carries a live send right to its thread kobject and keeps
@@ -471,12 +543,20 @@ void park_until_request(Worker* w) {
       t_constrained_worker = c;
       return;
     }
-    w->wake.store(0, std::memory_order_release);
+    w->wake.store(Worker::kIdle, std::memory_order_release);
     w->next_idle = g_idle;
     g_idle = w;
   }
-  while (!w->wake.load(std::memory_order_acquire))
-    futex(&w->wake, FUTEX_WAIT_PRIVATE, 0);
+  // An early handoff wins the CAS race and needs no host wake. If the
+  // assignment lands after our CAS but before WAIT, the kernel sees the
+  // changed value. Recheck after EINTR and spurious wakes.
+  int expected = Worker::kIdle;
+  if (w->wake.compare_exchange_strong(expected, Worker::kParking, std::memory_order_acquire)) {
+    while (w->wake.load(std::memory_order_acquire) != Worker::kAssigned) {
+      exec_checkpoint();
+      futex(&w->wake, FUTEX_WAIT_PRIVATE, Worker::kParking);
+    }
+  }
   t_constrained_worker = w->constrained;
 }
 
@@ -605,14 +685,14 @@ int worker_count() {
   return g_nworkers;
 }
 
-void reset_after_fork() {
+static void reset_pool_locked() {
   t_worker = nullptr;
   t_constrained_worker = false;
   // The child's one thread may be a background worker's copy: the process's own niceness.
   t_nice = INT_MIN;
   qos_nice_apply(0);
-  new (&g_wq_lock) Lock();
   g_idle = nullptr;
+  g_workers = nullptr;
   g_nworkers = 0;
   g_constrained = 0;
   g_active_constrained.store(0, std::memory_order_relaxed);
@@ -622,11 +702,35 @@ void reset_after_fork() {
   g_kevent_requested[0].store(false);
   g_kevent_requested[1].store(false);
   g_manager_busy.store(false);  // The parent's event manager cannot collect for the child.
+}
+
+void reset_after_fork() {
+  new (&g_wq_lock) Lock();
+  g_starting.store(0);
+  reset_pool_locked();
   threads_retired_reset();
 }
 
-void kill_others() {
-  ILOG(kMissing, "execve: other threads of the old image are not stopped");
+void reset_after_exec() {
+  // Host helpers survive exec and may still use both locks.
+  Hold h(g_wq_lock);
+  // Only the caller still runs guest code. Guest stacks belong to the old
+  // image and are released by VM reset, not by these host descriptors.
+  while (g_workers) {
+    Worker* w = g_workers;
+    g_workers = w->next_all;
+    w->release();
+  }
+  reset_pool_locked();
+  g_starting.store(0);
+}
+
+bool kill_others() {
+  int none = 0;
+  if (!g_starting.compare_exchange_strong(none, -1)) return false;
+  if (stop_siblings_for_exec()) return true;
+  g_starting.store(0);
+  return false;
 }
 
 void kevent_request(bool manager) {
@@ -662,7 +766,7 @@ int start(Start* s) {
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   pthread_attr_setstacksize(&attr, 64 * 1024);
   pthread_t t;
-  int err = create_host_thread(&t, &attr, host_thread_main, s);
+  int err = start_guest_host(&t, &attr, s);
   pthread_attr_destroy(&attr);
   if (err) {
     delete s;
@@ -679,13 +783,15 @@ int start(Start* s) {
 }  // namespace
 
 int spawn(const GuestRegs& r, uint32_t port, bool suspended) {
-  auto* s = new Start{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};
+  auto* s = new (std::nothrow) Start{r, port, ipc::kobject_key(port, mig::Kobj::kThread)};
+  if (!s) return ENOMEM;
   s->suspended = suspended;
   return start(s);
 }
 
 int spawn_state(const GuestState& st, uint32_t port) {
-  auto* s = new Start{GuestRegs{}, port, ipc::kobject_key(port, mig::Kobj::kThread)};
+  auto* s = new (std::nothrow) Start{GuestRegs{}, port, ipc::kobject_key(port, mig::Kobj::kThread)};
+  if (!s) return ENOMEM;
   s->whole_state = true;
   s->state = st;
   return start(s);
@@ -698,7 +804,8 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   const bool suspended = flags & 0x20000000u;                          // PTHREAD_START_SUSPENDED
   flags &= ~0x20000000u;
   flags |= 0x10000000;                                                 // TSD_BASE_SET
-  uint32_t port = ipc::kobject_port(mig::Kobj::kThread, 0);
+  uint32_t port = ipc::try_thread_port();
+  if (!port) return trap::Sys::fail(darwin::EAGAIN_);
   GuestRegs r{};
   r.pc = g_reg.thread_start;
   r.x[0] = a[3];  // pthread_t
@@ -732,19 +839,35 @@ trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
   if (gettid() == getpid()) {
     // The main thread (dispatch_main): a host leader that exits turns the process into
     // a zombie in /proc while its threads run on. Park it instead.
+    thread_retire();
     while (true) pause();
   }
-  if (t_worker && t_worker->constrained) {
+  if (Worker* w = t_worker) {
+    // An upcall can exit instead of returning through WQOPS_THREAD_RETURN.
+    // This worker is active, never on the idle list. Release queue ownership
+    // outside the worker lock to preserve queue -> worker lock order.
+    t_worker = nullptr;
+    t_constrained_worker = false;
     {
       Hold h(g_wq_lock);
-      if (t_worker->constrained) {
+      if (w->constrained) {
         --g_constrained;
-        if (!t_worker->blocked) g_active_constrained.fetch_sub(1, std::memory_order_seq_cst);
-        t_worker->constrained = false;
-        t_worker->blocked = false;
+        if (!w->blocked) g_active_constrained.fetch_sub(1, std::memory_order_seq_cst);
+      }
+      Worker** link = &g_workers;
+      while (*link && *link != w) link = &(*link)->next_all;
+      if (*link) {
+        *link = w->next_all;
+        --g_nworkers;
       }
     }
-    t_constrained_worker = false;
+    if (w->serving_wl == ~0ull) {
+      g_manager_busy.store(false);
+      if (kevent::workq_pending(true)) kevent_request(true);
+    } else if (w->serving_wl) {
+      kevent::workloop_rebind_thread(w->serving_wl, w->port, 0);
+    }
+    w->release();
     if (g_npending_atomic.load(std::memory_order_seq_cst) > 0) wake_pending_after_block();
   }
   thread_retire();

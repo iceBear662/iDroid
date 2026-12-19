@@ -124,8 +124,8 @@ bool spawned_as_app();
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);
 // execve() of `path` (a guest path) with `argv` from the kernel, from within any trap: the
 // process becomes that program, with a plain environment (PATH) and the added strings
-// guest_env gives it.
-[[noreturn]] void exec_replace(const char* path, const char* const* argv);
+// guest_env gives it. Returns only if the old image could not be stopped.
+void exec_replace(const char* path, const char* const* argv);
 trap::Sys fork();
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
 trap::Sys kill(trap::Ctx& c, const uint64_t* a);

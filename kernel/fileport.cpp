@@ -433,7 +433,18 @@ int copy(uint64_t key) {
   }
   if (e.owner != getpid()) {
     if (client >= 0) remote = request(key, Op::Copy);
-    if (remote < 0 || !e.queued) return remote;
+    if (remote < 0) return -1;
+    if (!e.queued) {
+      // pidfd_getfd always sets close-on-exec. Match F_DUPFD and
+      // SCM_RIGHTS only on the returned copy, never on transport sockets.
+      if (client < 0 && fcntl(remote, F_SETFD, 0) < 0) {
+        const int error = errno;
+        close(remote);
+        errno = error;
+        return -1;
+      }
+      return remote;
+    }
     int fd = peek_file(remote);
     int error = errno;
     close(remote);

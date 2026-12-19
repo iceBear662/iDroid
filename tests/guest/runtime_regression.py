@@ -11,7 +11,7 @@ parser.add_argument("--rounds", type=int, default=1, choices=range(1, 31))
 args = parser.parse_args()
 root = Path(__file__).resolve().parent
 cases = ("converted_socket", "execsocket", "port_limit", "kqueue_poll_idle",
-         "macos_host_stats", "p1_compat")
+         "macos_host_stats", "p1_compat", "spawn_inheritance", "parent_exit_events")
 failed = []
 for n in range(1, args.rounds + 1):
     for name in cases:

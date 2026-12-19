@@ -6,10 +6,12 @@
 // sets it: deallocate is true for a virtual copy and false for a physical one
 // (mach_msg_destroy frees the memory only when it is true).
 //   scripts/test-host.sh
+#include "ipc_guest_read.h"
 #include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <cerrno>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -97,14 +99,19 @@ namespace memobj {
 void note_region(uint64_t, uint64_t) {}
 }  // namespace memobj
 namespace vm {
+static thread_local bool fail_map;
+static thread_local uint32_t maps, unmaps;
 int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
+  if (fail_map) return 3;
   void* p = calloc(1, size ? size : 1);
   if (!p) return 12;  // ENOMEM
+  ++maps;
   *addr = reinterpret_cast<uint64_t>(p);
   return 0;
 }
 int deallocate(uint64_t addr, uint64_t size) {
   (void)size;
+  ++unmaps;
   free(reinterpret_cast<void*>(addr));
   return 0;
 }
@@ -211,6 +218,8 @@ static Received roundtrip(uint32_t port, uint32_t copy, uint32_t payload_size) {
   // capacity. Retry the same complex message with just the basic trailer.
   constexpr uint64_t large_audit = 2 | 4 | (3ull << 24);  // RCV_MSG | RCV_LARGE | TRAILER_AUDIT
   uint32_t required = 0;
+  r = ipc::receive_into(port, large_audit, 1, 8, &required);
+  check(r == ipc::MACH_RCV_INVALID_DATA, "bad short receive buffer leaves the message queued");
   r = ipc::receive_into(port, large_audit, reinterpret_cast<uint64_t>(rcv), size + 52 - 1, &required);
   check(r == ipc::MACH_RCV_TOO_LARGE && required == size + 52, "complex receive needs audit trailer");
 
@@ -390,6 +399,27 @@ static void descriptor_validation(uint32_t port) {
   uint8_t m[256];
   auto fresh = [&](uint32_t ndesc) { memset(m, 0, sizeof m); memcpy(m + 24, &ndesc, 4); };
 
+  {
+    alignas(8) uint8_t area[80] = {};
+    const uint64_t base = reinterpret_cast<uint64_t>(area);
+    uint64_t top = base + 33;
+    uint32_t got = 0;
+    fresh(0);
+    check(send_raw(m, 24, port, false) == 0, "queue for unaligned stack");
+    check(ipc::receive_into(port, 6, base + 1, 32, &got, nullptr, nullptr, &top) ==
+              ipc::MACH_RCV_TOO_LARGE && got == 32 && top == base + 33,
+          "alignment shortfall preserves message and cursor");
+    top = base + 79;
+    area[1] = 0xab;
+    for (unsigned j = 0; j < 2; ++j) {
+      if (j) check(send_raw(m, 24, port, false) == 0, "queue second stacked message");
+      check(!ipc::receive_into(port, 6, base + 1, 78, &got, nullptr, nullptr, &top) &&
+                top == base + 40 - 32 * j && got == 24 && area[1] == 0xab &&
+                area[40 - 32 * j + 20] == 0x61 && area[40 - 32 * j + 28] == 8,
+            "stacked receive writes message and trailer directly at aligned destination");
+    }
+  }
+
   fresh(1);
   check(send_raw(m, 48u * 1024 * 1024 - 64, port, true) == kLarge,
         "an oversized message is refused before descriptor allocation");
@@ -428,6 +458,16 @@ static void descriptor_validation(uint32_t port) {
   put_desc(m + 28, 1, 8, 2, 0x1000);
   check(send_raw(m, 28 + 16, port, true) == kType, "an out-of-line copy option of 2: invalid type");
 
+  for (uint8_t type : {1, 2}) {
+    fresh(1);
+    put_desc(m + 28, type, 1, type == 1 ? 0 : 20, 1);
+    check(send_raw(m, 44, port, true) == ipc::MACH_SEND_INVALID_MEMORY,
+          "unreadable OOL rejected before moving any rights");
+  }
+  fresh(1);
+  put_desc(m + 28, 1, UINT32_MAX, 0, 1);
+  check(send_raw(m, 44, port, true) == kLarge, "oversized OOL refused before allocation");
+
   // A bogus name in an out-of-line port array: refused, rather than sent as if it held.
   uint32_t names[2] = {port, 0x7777};
   fresh(1);
@@ -458,6 +498,36 @@ static void descriptor_validation(uint32_t port) {
   uint32_t tsz = 0, inuse0 = 0, inuse1 = 0;
   const int self = ipc::current_task();
   int32_t dest0[10], dest1[10], q0[10], q1[10];
+
+  // Leave the header, inline right and OOL array writable, but fault on the trailer.
+  {
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    auto* area = static_cast<uint8_t*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE,
+                                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    check(area != MAP_FAILED, "reserve copyout guard page");
+    if (area != MAP_FAILED) {
+      const uint32_t target = ipc::port_allocate(1);
+      check(target && !ipc::port_insert_right(target, target, 20), "existing send reference");
+      check(!mprotect(area + page, page, PROT_NONE), "protect trailer");
+      fresh(2);
+      put_desc(m + 28, 0, target, 20);
+      put_desc(m + 40, 2, 1, 20, reinterpret_cast<uint64_t>(&target));
+      check(!send_raw(m, 56, port, true), "queue merged rights before late fault");
+      const auto allocated = vm::maps, released = vm::unmaps;
+      uint32_t got = 0, kept = 0;
+      const uint64_t base = reinterpret_cast<uint64_t>(area + page - 56);
+      uint64_t top = base + 64;
+      check(ipc::receive_into(port, 6, base, 64, &got, nullptr, nullptr, &top) ==
+                ipc::MACH_RCV_INVALID_DATA && top == base + 64,
+            "trailer fault leaves stack cursor unchanged");
+      check(vm::maps == allocated + 1 && vm::unmaps == released + 1,
+            "late fault releases the OOL array");
+      check(!ipc::port_get_refs(self, target, 0, &kept) && kept == 1,
+            "late fault removes both delivered sends and preserves the original");
+      ipc::port_destroy(self, target);
+      munmap(area, 2 * page);
+    }
+  }
 
   // (a) A send right made for a port descriptor, then a guarded-port descriptor with a bogus name.
   check(ipc::port_space_basic_info(self, tsz, inuse0) && status(port, dest0) && dest0[6] == 0,
@@ -1619,6 +1689,25 @@ int main(int argc, char** argv) {
   uint32_t port = ipc::port_allocate(1);  // MACH_PORT_RIGHT_RECEIVE
   descriptor_validation(port);
 
+  {
+    uint8_t msg[44]{}, out[64]{};
+    uint32_t count = 1;
+    memcpy(msg + 24, &count, 4);
+    for (uint8_t type : {1, 2}) {
+      put_desc(msg + 28, type, 1, type == 2 ? 20 : 0, reinterpret_cast<uint64_t>(&port));
+      check(send_raw(msg, sizeof msg, port, true) == 0, "queue OOL before mapping failure");
+      vm::fail_map = true;
+      uint32_t got = 0;
+      const auto r = ipc::receive_into(port, 0, reinterpret_cast<uint64_t>(out), sizeof out, &got);
+      vm::fail_map = false;
+      uint64_t addr;
+      uint32_t length;
+      memcpy(&addr, out + 28, 8);
+      memcpy(&length, out + 40, 4);
+      check(r == ipc::MACH_RCV_BODY_VM_SPACE && got == sizeof msg && !addr && !length,
+            "OOL mapping failure returns a body error and an empty descriptor");
+    }
+  }
   sender_test(port);
   Received virt = roundtrip(port, 1, 64);  // MACH_MSG_VIRTUAL_COPY
   check(virt.deallocate == 1, "virtual copy: receiver deallocates");
@@ -3737,6 +3826,11 @@ int main(int argc, char** argv) {
     check(kr == 3 /*KERN_NO_SPACE*/ && dead.size() > 60000, "names used up: KERN_NO_SPACE");
     uint32_t again = ipc::port_allocate(1, &kr);
     check(again == 0 && kr == 3, "names used up: a new port is KERN_NO_SPACE too");
+    uint32_t ntasks = 0, before = 0, after = 0;
+    ipc::processor_set_counts(ntasks, before);
+    check(!ipc::try_thread_port(), "thread creation can retry a full name table");
+    ipc::processor_set_counts(ntasks, after);
+    check(before == after, "a failed thread port leaves no owned object");
     uint8_t rcv[512 + 68] = {};
     trap::Ctx ctx{};
     ipc::MsgArgs b{};

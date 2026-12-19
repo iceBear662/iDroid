@@ -761,7 +761,7 @@ class Host {
           rp.result = surface_lock(fd, static_cast<uint32_t>(rq.in[0]), rq.in[1] != 0);
           break;
         case gpulink::kSurfaceGone:
-          rp.result = surface_gone(fd, static_cast<uint32_t>(rq.in[0]));
+          rp.result = surface_gone(fd, static_cast<uint32_t>(rq.in[0]), rq.scalars_in > 1 && rq.in[1] == 1);
           break;
         case gpulink::kFrameThread:
           rp.result = frame_thread(fd, rq.scalars_in ? static_cast<int32_t>(rq.in[0]) : 0,
@@ -3419,8 +3419,9 @@ class Host {
 
   // A surface is gone from every process: its memory is given out again once no block names
   // it. kIOReturnTimeout where one still does after a while (a holder that has not ended).
-  int32_t surface_gone(int fd, uint32_t surface) {
+  int32_t surface_gone(int fd, uint32_t surface, bool probe) {
     std::unique_lock<std::mutex> hold(surface_lock_);
+    if (probe) return surfaces_.count(surface) ? kIOReturnTimeout : kIOReturnSuccess;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     constexpr auto kGonePeerCheck = std::chrono::milliseconds(100);
     auto next_check = std::chrono::steady_clock::now() + kGonePeerCheck;

@@ -490,19 +490,29 @@ void enlarge_yuv8_rows(void* ctx, int first, int last) {
   }
 }
 
-bool try_copy_or_enlarge_yuv8(const PlaneCopy& c, int rows, bool turn) {
+// Same layout, different surfaces, no blending. Copy only visible bytes
+// so that clipped rectangles and row padding outside the layer survive.
+bool copy_exact_rows(const PlaneCopy& c, int rows) {
   const Plane& src = c.s->pl[c.plane];
   const Plane& dst = c.d->pl[c.plane];
   const Walk& w = c.walk[c.plane];
   const int width = c.x1 - c.x0;
   constexpr int one = 1 << 16;
-  if (w.dxx == one && w.dyy == one && !((w.x0 | w.y0) & (one - 1)) &&
+  if (w.dxx == one && w.dyy == one && !w.dxy && !w.dyx && !((w.x0 | w.y0) & (one - 1)) &&
       w.x0 >= 0 && w.y0 >= 0 && (w.x0 >> 16) + width <= src.w && (w.y0 >> 16) + rows <= src.h) {
     for (int y = 0; y < rows; ++y)
       memcpy(dst.p + (c.y0 + y) * dst.stride + c.x0 * dst.bpe,
              src.p + ((w.y0 >> 16) + y) * src.stride + (w.x0 >> 16) * src.bpe, width * src.bpe);
     return true;
   }
+  return false;
+}
+
+bool try_enlarge_yuv8(const PlaneCopy& c, int rows, bool turn) {
+  const Plane& src = c.s->pl[c.plane];
+  const Walk& w = c.walk[c.plane];
+  const int width = c.x1 - c.x0;
+  constexpr int one = 1 << 16;
   // Cache filtered rows for enlargement along the source vertical axis.
   // A quarter turn advances along that axis across a destination row.
   const int64_t step = turn ? w.dxy : w.dyy;
@@ -629,8 +639,12 @@ void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const ios
                      fixed(ey * by * ry)};
     }
     Pool::Fn rows = copy_rows;
-    if (s.f.kind == Kind::kYuv8 && sp.pixel_format == dp.pixel_format) {
-      if (sbase != dbase && try_copy_or_enlarge_yuv8(c, y1 - c.y0, transform & kTurn)) continue;
+    const bool same_format = sp.pixel_format == dp.pixel_format;
+    if (same_format && !c.over && sbase != dbase &&
+        (s.f.kind == Kind::kRgb32 || s.f.kind == Kind::kYuv8) && copy_exact_rows(c, y1 - c.y0))
+      continue;
+    if (s.f.kind == Kind::kYuv8 && same_format) {
+      if (sbase != dbase && try_enlarge_yuv8(c, y1 - c.y0, transform & kTurn)) continue;
       rows = dpl ? copy_yuv8_rows<1> : copy_yuv8_rows<0>;
     }
     Pool::run(y1 - c.y0, rows, &c);

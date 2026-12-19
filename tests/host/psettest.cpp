@@ -5,6 +5,7 @@
 // membership/queue/destruction transitions, io_interest callback drops, ready hooks,
 // blocked receiver wakeups, and randomized parity against a reference model.
 //   scripts/test-host.sh
+#include "ipc_guest_read.h"
 #include <pthread.h>
 #include <unistd.h>
 

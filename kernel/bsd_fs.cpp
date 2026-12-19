@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -39,6 +40,7 @@
 #include "trap.h"
 #include "proc.h"
 #include "sem.h"
+#include "signals.h"
 #include "shm.h"
 #include "threads.h"
 #include "gen/trap_names.inc"
@@ -2648,13 +2650,17 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = host(fdatasync(static_cast<int>(a[0])));
       return true;
     }
-    // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
-    // installs from stalling on host block-device flushes during boot.
+    // As with F_FULLFSYNC, never report success before the host flush
+    // completes for regular files and directory metadata.
     // A descriptor that is no file's (a pipe, a socket) has nothing to write out: EINVAL.
     case B_fsync: case B_fsync_nocancel: {
       struct stat st;
       if (fstat(static_cast<int>(a[0]), &st)) *out = Sys::fail(d::EBADF_);
       else if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && is_anonymous_pipe(static_cast<int>(a[0])))) *out = Sys::fail(d::EINVAL_);
+      else if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
+        threads::BlockingGuard bg;
+        *out = host(fsync(static_cast<int>(a[0])));
+      }
       else *out = Sys::ok();
       return true;
     }
@@ -2712,16 +2718,23 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // (struct pollfd*, nfds, timeout ms): the layout and the low event bits are Linux's.
       uint32_t nfds = static_cast<uint32_t>(a[1]);
       if (nfds > 4096) { *out = Sys::fail(d::EINVAL_); return true; }
-      struct pollfd* gfds = gp<struct pollfd>(a[0]);
+      // Keep the requested Darwin flags across the sleep. The caller's
+      // array may have changed or disappeared before the host wakes us.
+      uint8_t stack_events[64];
+      std::vector<uint8_t> heap_events;
+      uint8_t* requested = stack_events;
       struct pollfd stack_fds[64];
       std::vector<struct pollfd> heap_fds;
       struct pollfd* fds = stack_fds;
       if (nfds > 64) {
         heap_fds.resize(nfds);
         fds = heap_fds.data();
+        heap_events.resize(nfds);
+        requested = heap_events.data();
       }
+      if (!guest_read(fds, a[0], nfds * sizeof(*fds))) { *out = Sys::fail(d::EFAULT_); return true; }
       for (uint32_t i = 0; i < nfds; ++i) {
-        fds[i] = gfds[i];
+        requested[i] = static_cast<uint8_t>(fds[i].events);
         fds[i].events = static_cast<short>((fds[i].events & 0x3f) | ((fds[i].events & 0xc0) ? POLLIN : 0));
       }
       const int timeout = static_cast<int>(a[2]);
@@ -2733,11 +2746,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
       for (uint32_t i = 0; i < nfds; ++i) {
         short ev = fds[i].revents & 0x3f;
-        if ((ev & POLLERR) && (gfds[i].events & (POLLIN | 0x40)) && icmp_poll_err_is_readable(fds[i].fd)) {
+        if ((ev & POLLERR) && (requested[i] & (POLLIN | 0x40)) && icmp_poll_err_is_readable(fds[i].fd)) {
           ev = static_cast<short>((ev & ~POLLERR) | POLLIN);
         }
-        if ((ev & POLLIN) && (gfds[i].events & 0x40)) ev |= 0x40;  // POLLRDNORM
-        gfds[i].revents = ev;
+        if ((ev & POLLIN) && (requested[i] & 0x40)) ev |= 0x40;  // POLLRDNORM
+        const uint64_t dst = a[0] + i * sizeof(*fds) + offsetof(struct pollfd, revents);
+        if (!guest_write(dst, &ev, sizeof ev)) { *out = Sys::fail(d::EFAULT_); return true; }
       }
       *out = Sys::ok(static_cast<uint64_t>(r));
       return true;
@@ -2748,15 +2762,20 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int nd = static_cast<int>(a[0]);
       if (nd < 0 || nd > 4096) { *out = Sys::fail(d::EINVAL_); return true; }
       bool ps = n == B_pselect || n == B_pselect_nocancel;
-      uint8_t* sets[3] = {a[1] ? gp<uint8_t>(a[1]) : nullptr, a[2] ? gp<uint8_t>(a[2]) : nullptr,
-                          a[3] ? gp<uint8_t>(a[3]) : nullptr};
+      const size_t set_bytes = (static_cast<size_t>(nd) + 31) / 32 * 4;
+      uint8_t storage[3][4096 / 8];
+      uint8_t* sets[3]{};
+      for (int k = 0; k < 3; ++k) {
+        if (!a[1 + k]) continue;
+        sets[k] = storage[k];
+        if (!guest_read(sets[k], a[1 + k], set_bytes)) { *out = Sys::fail(d::EFAULT_); return true; }
+      }
       int timeout = -1;
       if (a[4]) {
-        int64_t sec;
-        memcpy(&sec, gp<uint8_t>(a[4]), 8);
-        int64_t sub = 0;
-        if (ps) memcpy(&sub, gp<uint8_t>(a[4]) + 8, 8);
-        else { int32_t us; memcpy(&us, gp<uint8_t>(a[4]) + 8, 4); sub = int64_t{us} * 1000; }
+        int64_t tv[2]{};
+        if (!guest_read(tv, a[4], ps ? 16 : 12)) { *out = Sys::fail(d::EFAULT_); return true; }
+        const int64_t sec = tv[0];
+        const int64_t sub = ps ? tv[1] : int64_t{static_cast<int32_t>(tv[1])} * 1000;
         if (sec < 0 || sub < 0 || sub >= 1000000000ll) { *out = Sys::fail(d::EINVAL_); return true; }
         if (sec > INT32_MAX / 1000) {
           timeout = INT32_MAX;
@@ -2778,11 +2797,24 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           ++nfds;
         }
       };
-      for (int fd = 0; fd < nd; ++fd) {
-        short ev = 0;
+      // Snapshot Darwin fd_set words, visiting only requested descriptors.
+      for (int base = 0; base < nd; base += 32) {
+        uint32_t bits[3]{};
+        const int left = nd - base;
+        const size_t bytes = left >= 32 ? 4 : (left + 7) / 8;
         for (int k = 0; k < 3; ++k)
-          if (sets[k] && (sets[k][fd / 8] >> (fd % 8) & 1)) ev |= kEv[k];
-        if (ev) push_fd(fd, ev);
+          if (sets[k]) memcpy(&bits[k], sets[k] + base / 8, bytes);
+        uint32_t pending = bits[0] | bits[1] | bits[2];
+        if (left < 32) pending &= (1u << left) - 1;
+        while (pending) {
+          const int bit = __builtin_ctz(pending);
+          const uint32_t mask = 1u << bit;
+          short ev = 0;
+          for (int k = 0; k < 3; ++k)
+            if (bits[k] & mask) ev |= kEv[k];
+          push_fd(base + bit, ev);
+          pending &= pending - 1;
+        }
       }
       struct pollfd* fds = heap_fds.empty() ? stack_fds : heap_fds.data();
       int r;
@@ -2792,10 +2824,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
       for (int k = 0; k < 3; ++k)
-        if (sets[k]) memset(sets[k], 0, (static_cast<size_t>(nd) + 31) / 32 * 4);
+        if (sets[k]) memset(sets[k], 0, set_bytes);
       int ready = 0;
-      for (uint32_t i = 0; i < nfds; ++i) {
+      for (uint32_t i = 0; i < nfds && r > 0; ++i) {
         auto& f = fds[i];
+        if (!f.revents) continue;
+        --r;  // poll counts descriptors, select counts ready bits.
         if (f.revents & POLLNVAL) { *out = Sys::fail(d::EBADF_); return true; }
         for (int k = 0; k < 3; ++k) {
           // An error or hangup makes the descriptor readable and writable, as select reports it.
@@ -2804,6 +2838,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
             sets[k][f.fd / 8] |= static_cast<uint8_t>(1u << (f.fd % 8));
             ++ready;
           }
+        }
+      }
+      for (int k = 0; k < 3; ++k) {
+        if (sets[k] && !guest_write(a[1 + k], sets[k], set_bytes)) {
+          *out = Sys::fail(d::EFAULT_);
+          return true;
         }
       }
       *out = Sys::ok(static_cast<uint64_t>(ready));
@@ -2986,8 +3026,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         int e = sem::trywait(w);
         *out = e ? Sys::fail(e) : Sys::ok();
       } else {
-        sem::wait(w);
-        *out = Sys::ok();
+        int e = sem::wait(w, [] { return thread_ending() || guest_signal_has_pending(current_thread()); });
+        *out = e ? Sys::fail(e) : Sys::ok();
       }
       munmap(m, 4096);
       return true;
@@ -3029,10 +3069,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       const size_t hbase = hlen + 1, gbase = glen + 1;
       uint64_t used = 0, count = 0;
-      uint8_t dbuf[4096];
+      alignas(struct dirent64) uint8_t dbuf[4096];
+      // A consumed batch already leaves the host cursor at its last d_off.
+      // Keep the cookie for rollback if the next record does not fit.
+      off_t pos = lseek(dfd, 0, SEEK_CUR);
+      if (pos < 0) { *out = Sys::fail(d::err(errno)); return true; }
       while (true) {
-        off_t pos = lseek(dfd, 0, SEEK_CUR);
         long nb = syscall(SYS_getdents64, dfd, dbuf, sizeof dbuf);
+        if (nb < 0 && !count) { *out = Sys::fail(d::err(errno)); return true; }
         if (nb <= 0) break;
         bool full = false;
         for (long i = 0; i < nb;) {
@@ -3050,15 +3094,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           // truncates what does not fit, and a cut-off record would end the buffer).
           uint64_t left = a[3] - used;
           alignas(8) uint8_t rec[8192];
-          Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
+          Sys r = do_getattrlist(ch, cg, reinterpret_cast<uint64_t>(al),
+                                 reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
                                  kFsoptNoFollow | kFsoptCmnExtended | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/), -1, false,
                                  /*listed=*/true);
           if (r.err) {
             // A failed document lookup must not silently hide a Mac file.
             // Return completed records first, then retry from this entry.
-            uint32_t common;
-            memcpy(&common, gp<uint8_t>(a[1]) + 4, sizeof common);
-            if (d::g_macos_ssv && (common & 0x100000) && r.err != d::ENOENT_) {
+            if (d::g_macos_ssv && (al[1] & 0x100000) && r.err != d::ENOENT_) {
               lseek(dfd, pos, SEEK_SET);
               *out = count ? Sys::ok(count) : r;
               return true;
@@ -3081,8 +3124,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           ++count;
           pos = de->d_off;
         }
-        lseek(dfd, pos, SEEK_SET);
-        if (full) break;
+        if (full) {
+          if (lseek(dfd, pos, SEEK_SET) < 0 && !count) { *out = Sys::fail(d::err(errno)); return true; }
+          if (!count) { *out = Sys::fail(d::ERANGE_); return true; }
+          break;
+        }
       }
       *out = Sys::ok(count);
       return true;

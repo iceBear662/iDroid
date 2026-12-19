@@ -2,6 +2,7 @@
 
 // Two guest roles with the kernel's fileport relay, no firmware or radio.
 // Build the guest requests by ABI offset, independently of the kernel structs.
+#include "ipc_guest_read.h"
 #include <poll.h>
 #include <pthread.h>
 #include <sys/mman.h>

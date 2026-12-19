@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <utility>
 #include <vector>
@@ -62,6 +63,7 @@ struct Surface {
   bool dying;
   bool on_gpu;  // the GPU was asked to work on it in place
   uint64_t ram_at, ram_len;
+  bool retry;
 };
 
 constexpr size_t kKvLockStripes = 64;
@@ -80,6 +82,9 @@ struct Table {
   uint32_t next_id;
   Surface s[kMaxSurfaces];
   KvStripe kv_locks[kKvLockStripes];
+  std::atomic<uint32_t> retries;
+  uint32_t retry_cursor;
+  uint64_t next_probe_ns;
 };
 
 Table* g;
@@ -723,6 +728,52 @@ void unpin_local(uint32_t id) {
   }
 }
 
+void release_ram(uint32_t id, uint64_t ram_at, uint64_t ram_len) {
+  // Its memory back to the system, and zeros for the surface that takes the part next.
+  int fd = -1;
+  uint64_t ram_size = 0;
+  if (gpu::surface_ram(&fd, &ram_size))
+    fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
+  shm::Hold h(g->lock);
+  for (auto& s : g->s)
+    if (s.used && s.dying && s.id == id) s.used = false;
+}
+
+// Only a later create triggers a retry. Do not poll in the background or
+// hold the shared table lock across a host call. Keep the slot occupied
+// until the successful probe's owner has finished clearing its pages.
+void retry_surface() {
+  if (!g->retries.load(std::memory_order_relaxed)) return;
+  timespec ts{};
+  if (clock_gettime(CLOCK_MONOTONIC, &ts)) return;
+  const uint64_t now = uint64_t(ts.tv_sec) * 1000000000ull + ts.tv_nsec;
+  uint32_t id = 0, slot = 0;
+  {
+    shm::Hold h(g->lock);
+    if (now < g->next_probe_ns) return;
+    for (int i = 0; i < kMaxSurfaces; ++i) {
+      slot = g->retry_cursor++ % kMaxSurfaces;
+      const Surface& s = g->s[slot];
+      if (!s.used || !s.dying || !s.retry) continue;
+      id = s.id;
+      g->next_probe_ns = now + 250000000ull;
+      break;
+    }
+  }
+  if (!id || !gpu::surface_gone(id, true)) return;
+  uint64_t at, len;
+  {
+    shm::Hold h(g->lock);
+    Surface& s = g->s[slot];
+    if (!s.used || !s.dying || !s.retry || s.id != id) return;
+    s.retry = false;
+    g->retries.fetch_sub(1, std::memory_order_relaxed);
+    at = s.ram_at;
+    len = s.ram_len;
+  }
+  release_ram(id, at, len);
+}
+
 void drop_global(uint32_t id) {
   bool gone = false, in_ram = false, on_gpu = false;
   uint64_t ram_at = 0, ram_len = 0;
@@ -751,18 +802,16 @@ void drop_global(uint32_t id) {
   // The GPU's host writes its copy of a surface to the pixels as it lets go of them, after the
   // surface's last holder has: the part is given out again only once it has.
   if (on_gpu && !gpu::surface_gone(id)) {
-    logf("ikernel: IOSurface %u is gone and the GPU's host still uses its pixels: their %llu bytes stay unused",
-         id, (unsigned long long)ram_len);
+    shm::Hold h(g->lock);
+    for (auto& s : g->s) {
+      if (!s.used || !s.dying || s.id != id || s.retry) continue;
+      s.retry = true;
+      g->retries.fetch_add(1, std::memory_order_relaxed);
+      break;
+    }
     return;
   }
-  // Its memory back to the system, and zeros for the surface that takes the part next.
-  int fd = -1;
-  uint64_t ram_size = 0;
-  if (gpu::surface_ram(&fd, &ram_size))
-    fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
-  shm::Hold h(g->lock);
-  for (auto& s : g->s)
-    if (s.used && s.dying && s.id == id) s.used = false;
+  release_ram(id, ram_at, ram_len);
 }
 
 // The create/lookup reply ("lock result"): 0x88 bytes, then one 0x98-byte record per
@@ -1237,6 +1286,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       uint64_t ram_size = 0, ram_at = 0;
       const uint64_t ram_len = kStatePage + p.alloc_size;
       bool in_ram = gpu::surface_ram(&ram_fd, &ram_size);
+      if (in_ram) retry_surface();
       {
         shm::Hold h(g->lock);
         in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
@@ -1244,7 +1294,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
           if (!s.used) {
             id = g->next_id++;
             if (!id) id = g->next_id++;
-            s = {true, id, 1, p, in_ram, false, false, ram_at, ram_len};
+            s = {true, id, 1, p, in_ram, false, false, ram_at, ram_len, false};
             break;
           }
       }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Link the real event collector with a synchronous IPC double. Run the competing
 // collector exactly where a Mach lookup releases the event lock, without sleeps.
+#include "ipc_guest_read.h"
 #include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -308,7 +309,7 @@ bool peek(uint32_t, uint32_t*, uint32_t*) {
   }
   return message;
 }
-uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) {
+uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*, uint64_t*) {
   std::abort();
 }
 }  // namespace ipc

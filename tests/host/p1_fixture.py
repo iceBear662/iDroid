@@ -40,7 +40,7 @@ Sys sync_call(int op, uint64_t* a) {
   auto dispatch = [&]() -> bool {
     switch(op) {
 """
-src += part("bsd_fs.cpp", "    case B_fdatasync:", "    // Same strategy as F_FULLFSYNC")
+src += part("bsd_fs.cpp", "    case B_fdatasync:", "    // As with F_FULLFSYNC")
 src += """
     default: return false;
     }

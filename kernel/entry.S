@@ -297,8 +297,13 @@ idroid_signal_entry:
     movk x11, #0x524f, lsl #16
     cmp x10, x11
     b.ne 1f
-    ldr x18, [x9, #TH_X18]
+    // A nested signal in host code must push above the live Android
+    // shadow stack frames, not rewind to the guest-to-host entry value.
     ldr x10, [x9, #TH_TPIDR]
+    ldr x11, [sp, #16]
+    cmp x11, x10
+    b.eq 1f
+    ldr x18, [x9, #TH_X18]
     msr tpidr_el0, x10
 1:  bl idroid_signal_dispatch
     ldr x10, [sp, #16]
@@ -314,7 +319,40 @@ idroid_signal_entry:
     .globl idroid_guest_word_recover
     .globl idroid_guest_store32
     .type idroid_guest_store32, %function
+    .globl idroid_guest_memcpy
+    .type idroid_guest_memcpy, %function
 idroid_guest_word_fault_lo:
+// Leaf only: the shared signal recovery label returns directly to our caller.
+// Never read across the end, including when the next page is inaccessible.
+idroid_guest_memcpy:
+    cmp x2, #16
+    b.lo 2f
+1:  ldp x3, x4, [x1], #16
+    stp x3, x4, [x0], #16
+    sub x2, x2, #16
+    cmp x2, #16
+    b.hs 1b
+2:  cbz x2, 4f
+    // Keep aligned word snapshots (notably dispatch queue state) in one
+    // load/store. Also handle the 8-byte tail of a Mach header here.
+    cmp x2, #8
+    b.ne 5f
+    ldr x3, [x1]
+    str x3, [x0]
+    b 4f
+5:  cmp x2, #4
+    b.ne 3f
+    ldr w3, [x1]
+    str w3, [x0]
+    b 4f
+3:  ldrb w3, [x1], #1
+    strb w3, [x0], #1
+    subs x2, x2, #1
+    b.ne 3b
+4:  mov w0, #0
+    ret
+    .size idroid_guest_memcpy, .-idroid_guest_memcpy
+
 idroid_guest_store32:
     str w1, [x0]
     mov w0, #0

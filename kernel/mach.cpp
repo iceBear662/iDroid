@@ -59,19 +59,20 @@ uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
   uint64_t options = a[1];
   ipc::MsgArgs m{};
   uint64_t aux_rcv = 0;
+  const uint64_t empty_aux = 0;
   if (options & 0x100000000ull) {
     // MACH64_MSG_VECTOR: a[0] -> mach_msg_vector_t[] {data, rcv_addr, send_size, rcv_size};
     // [0] is the message, [1] auxiliary data (none is ever produced here).
     uint32_t nsend = static_cast<uint32_t>(a[2] >> 32), nrcv = static_cast<uint32_t>(a[6]);
     uint32_t n = nsend > nrcv ? nsend : nrcv;
     uint64_t v0[3];
-    memcpy(v0, reinterpret_cast<void*>(a[0]), 24);
+    if (!guest_read(v0, a[0], sizeof v0)) return ipc::MACH_SEND_INVALID_DATA;
     m.buf = v0[0];
     m.send_size = static_cast<uint32_t>(v0[2]);
     m.rcv_size = static_cast<uint32_t>(v0[2] >> 32);
     if (n > 1) {
       uint64_t v1[3];
-      memcpy(v1, reinterpret_cast<void*>(a[0] + 24), 24);
+      if (!guest_read(v1, a[0] + 24, sizeof v1)) return ipc::MACH_SEND_INVALID_DATA;
       aux_rcv = v1[1] ? v1[1] : v1[0];
       if (static_cast<uint32_t>(v1[2] >> 32) < 8) aux_rcv = 0;
     }
@@ -91,7 +92,7 @@ uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
       m.options = options & ~1ull;
       m.buf = v0[1];
       m.rcv_name = static_cast<uint32_t>(a[5] >> 32);
-      if (aux_rcv) memset(reinterpret_cast<void*>(aux_rcv), 0, 8);
+      if (aux_rcv && !guest_write(aux_rcv, &empty_aux, 8)) return ipc::MACH_RCV_INVALID_DATA;
       return (options & 2) ? ipc::mach_msg(c, m) : 0;
     }
   } else {
@@ -107,7 +108,7 @@ uint64_t mach_msg2(Ctx& c, const uint64_t* a) {
   m.id = static_cast<uint32_t>(a[4] >> 32);
   m.rcv_name = static_cast<uint32_t>(a[5] >> 32);
   m.timeout_ms = a[7];
-  if (aux_rcv) memset(reinterpret_cast<void*>(aux_rcv), 0, 8);  // no auxiliary data
+  if (aux_rcv && !guest_write(aux_rcv, &empty_aux, 8)) return ipc::MACH_RCV_INVALID_DATA;  // no auxiliary data
   return ipc::mach_msg(c, m);
 }
 
@@ -257,12 +258,17 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       // mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
       ipc::MsgArgs m{};
       m.options = static_cast<uint32_t>(a[1]);
-      m.bits = get<uint32_t>(a[0]);
       m.send_size = static_cast<uint32_t>(a[2]);
-      m.remote = get<uint32_t>(a[0] + 8);
-      m.local = get<uint32_t>(a[0] + 12);
-      m.voucher = get<uint32_t>(a[0] + 16);
-      m.id = get<uint32_t>(a[0] + 20);
+      if (m.options & 1) {
+        uint32_t header[6];
+        if (m.send_size < sizeof header) return ipc::MACH_SEND_MSG_TOO_SMALL;
+        if (!guest_read(header, a[0], sizeof header)) return ipc::MACH_SEND_INVALID_DATA;
+        m.bits = header[0];
+        m.remote = header[2];
+        m.local = header[3];
+        m.voucher = header[4];
+        m.id = header[5];
+      }
       m.buf = a[0];
       m.rcv_size = static_cast<uint32_t>(a[3]);
       m.rcv_name = static_cast<uint32_t>(a[4]);

@@ -69,6 +69,8 @@ struct ThreadHost {
   // Published during interruptible kernel futex waits (location wait and blocked Mach sends)
   // so signal delivery winning the race before FUTEX_WAIT invalidates the expected sequence.
   std::atomic<uint32_t>* location_wait;
+  uint32_t port_readers;  // guarded by g_retired_lock, never used by entry.S
+  int32_t exec_stop;  // 0 running, 1 requested, 2 parked, 3 committed
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -105,6 +107,9 @@ uint32_t live_threads(LiveThread* out, uint32_t max);
 // The calling thread is about to end (pthread_exit follows): its block may be reused once
 // it is gone.
 void thread_retire();
+// Called only with new guest thread creation excluded.
+bool stop_siblings_for_exec();
+void exec_checkpoint();  // safe points outside normal syscall return
 void threads_retired_reset();  // in a forked child
 ThreadHost* current_thread();  // valid inside the signal handler
 
@@ -188,6 +193,11 @@ bool probes_configured();
 extern uint32_t g_probe_after;
 void probe_tick();  // every trap: arms the probes at the program's 2000th
 void install_seccomp();
+
+// Non-overlapping copy into host storage. Discard all output on a short fault.
+bool guest_read(void* dst, uint64_t src, uint64_t bytes);
+// Non-overlapping guest output. On failure a prefix may already be visible.
+bool guest_write(uint64_t dst, const void* src, uint64_t bytes);
 
 }  // namespace idroid
 

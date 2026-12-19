@@ -3,6 +3,7 @@
 // Exercise the real process/IPC tables with Linux children, without an iOS firmware.
 // Including the implementations lets this test hold publication at deterministic points;
 // discarded guest-entry paths are removed by --gc-sections (scripts/test-host.sh).
+#include "ipc_guest_read.h"
 #include <pthread.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -210,7 +211,18 @@ void idle_children() {
   Child a = child(false, false), b = child(false, false);
   all_probes = pid_probes = 0;
   check(p::poll_children() && all_probes == 1 && pid_probes == 0, "single idle group probe");
-  for (const Child& c : {a, b}) {
+  Child third = child(false, false);
+  {
+    shm::Hold h(p::g->lock);
+    p::g->procs[third.slot].auto_collect = true;
+  }
+  all_probes = pid_probes = 0;
+  check(p::poll_children() && all_probes == 1 && pid_probes == 1, "only probe adopted child individually");
+  {
+    shm::Hold h(p::g->lock);
+    p::g->procs[third.slot].auto_collect = false;
+  }
+  for (const Child& c : {a, b, third}) {
     byte(c.go, true); close(c.go);
     host_ended(c);
     p::poll_children();
@@ -1334,6 +1346,17 @@ int main(int argc, char** argv) {
   baseline_refs = ipc::g->ports[retained_port].srights;
   const char* group = argc > 1 ? argv[1] : "all";
   if (!strcmp(group, "all") || !strcmp(group, "pending")) {
+    // Simulate a recycled port slot without exhausting the entire port table.
+    uint32_t slot = ipc::g->ports[retained_port].gen;
+    check(!ipc::host_special_set(11, name), "retain host right");
+    ++ipc::g->ports[retained_port].gen;
+    uint32_t out = 0;
+    check(!ipc::registered_get(0, 0, &out) && out == UINT32_MAX, "stale registered right");
+    check(!ipc::host_special_get(11, &out) && out == UINT32_MAX, "stale host right");
+    refs(baseline_refs + 1);
+    ipc::g->ports[retained_port].gen = slot;
+    check(!ipc::host_special_set(11, 0), "release host right");
+    refs(baseline_refs);
     idle_children();
     pending_waits();
     pending_autoreap();

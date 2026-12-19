@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Exercise the SCM_RIGHTS transport even on hosts where pidfd_getfd works.
+#include "ipc_guest_read.h"
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -103,6 +104,7 @@ static void read_only() {
     close(fd);
     int a = fileport::copy(keys[0]), b = fileport::copy(keys[31]);
     assert(a >= 0 && b >= 0 && a != b);
+    assert(fcntl(a, F_GETFD) == 0 && fcntl(b, F_GETFD) == 0);
     assert((fcntl(a, F_GETFL) & O_ACCMODE) == O_RDONLY);
     assert(lseek(a, 0, SEEK_CUR) == 137 && lseek(a, 42, SEEK_SET) == 42);
     assert(lseek(b, 0, SEEK_CUR) == 42);
@@ -137,6 +139,7 @@ static void lifetime(bool child_sends) {
   if (child_sends || !child) {
     int a = fileport::copy(*key), b = fileport::copy(*key);
     assert(a >= 0 && b >= 0 && a != b);
+    assert(fcntl(a, F_GETFD) == 0 && fcntl(b, F_GETFD) == 0);
     assert(write(a, "a", 1) == 1 && write(b, "b", 1) == 1);
     close(a);
     close(b);

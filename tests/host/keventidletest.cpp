@@ -3,6 +3,8 @@
 // Host test verifying that kevent's timer_main thread sleeps with zero periodic
 // wakeups when no EVFILT_TIMER, active workloop, or NECP route watch is armed,
 // while still firing timers, workloop watchdog recovery, and NECP route ticks.
+#include "ipc_guest_read.h"
+#include <cerrno>
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -32,13 +34,15 @@ bool thread_ending() { return false; }
 
 ThreadHost* current_thread() { return nullptr; }
 
+static int helper_attempts;
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
+  if (++helper_attempts == 2) return EAGAIN;
   return pthread_create(t, attr, main, arg);
 }
 
 namespace ipc {
 bool peek(uint32_t, uint32_t*, uint32_t*) { return false; }
-uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) { return 0; }
+uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*, uint64_t*) { return 0; }
 void set_ready_hook(uint32_t, ReadyHook, uint64_t) {}
 void set_ready_batch_hook(ReadyBatchHook) {}
 void clear_ready_hook(uint32_t, uint64_t) {}
@@ -183,7 +187,9 @@ struct DarwinTimespec {
 int main() {
   using namespace idroid;
   // 1. Start kevent threads with no timers, workloops, or NECP watch.
+  check(kevent::kqueue_create().err == darwin::EAGAIN_, "partial helper startup reports failure");
   auto kq_res = kevent::kqueue_create();
+  check(helper_attempts == 4, "retry starts only the missing helpers");
   check(kq_res.err == 0 && kq_res.v0 > 0, "kqueue_create succeeds");
   const uint64_t kq = kq_res.v0;
 

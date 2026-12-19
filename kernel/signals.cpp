@@ -56,6 +56,18 @@ static_assert(sizeof(std::atomic<bool>) == 1 && std::atomic<bool>::is_always_loc
 namespace idroid {
 namespace d = darwin;
 
+extern "C" int idroid_guest_memcpy(void*, const void*, uint64_t);
+
+bool guest_read(void* dst, uint64_t src, uint64_t bytes) {
+  return !bytes || (vm::range_in_guest(src, bytes) &&
+                    idroid_guest_memcpy(dst, reinterpret_cast<const void*>(src), bytes) == 0);
+}
+
+bool guest_write(uint64_t dst, const void* src, uint64_t bytes) {
+  return !bytes || (vm::range_in_guest(dst, bytes) &&
+                    idroid_guest_memcpy(reinterpret_cast<void*>(dst), src, bytes) == 0);
+}
+
 namespace {
 // Host-TLS mirror of this thread's ThreadHost so idroid_enter_guest_regs can load
 // ThreadHost* into TPIDR_EL0 even when called from a regular host pthread stack.
@@ -144,7 +156,7 @@ bool thread_gone(int32_t tid) { return syscall(SYS_tgkill, getpid(), tid, 0) != 
 uint64_t take_retired() {
   RetiredHold h;
   for (int i = 0; i < g_nretired; ++i)
-    if (thread_gone(g_retired[i].tid)) {
+    if (!reinterpret_cast<ThreadHost*>(g_retired[i].base)->port_readers && thread_gone(g_retired[i].tid)) {
       uint64_t base = g_retired[i].base;
       g_retired[i] = g_retired[--g_nretired];
       return base;
@@ -155,12 +167,14 @@ uint64_t take_retired() {
 // The threads that can run guest code, for thread_suspend_port to find by their ports.
 constexpr int kMaxLive = 1024;
 std::atomic<ThreadHost*> g_live[kMaxLive];
+std::atomic<bool> g_live_overflow{false};
 
 void live_add(ThreadHost* th) {
   for (auto& slot : g_live) {
     ThreadHost* none = nullptr;
     if (slot.compare_exchange_strong(none, th)) return;
   }
+  g_live_overflow.store(true);
   logf("ikernel: more than %d threads: thread_suspend will not find thread %d", kMaxLive, th->host_tid);
 }
 
@@ -177,16 +191,17 @@ bool live_has(const ThreadHost* th) {
   return false;
 }
 
-ThreadHost* live_find(uint32_t port) {
+ThreadHost* live_find(uint32_t port, uint64_t key) {
   if (!port) return nullptr;
   for (auto& slot : g_live) {
     ThreadHost* th = slot.load(std::memory_order_acquire);
-    if (th && __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port) return th;
+    if (!th || __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) != port) continue;
+    const uint64_t cached = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+    if (!cached || !key || cached == key) return th;
   }
   // task_threads can hand out another name for a thread whose own name was dropped, and a
   // right moved through a message (thread_create_running's reply) comes back under a new one:
   // each names the same port, whose stable key the thread keeps.
-  uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
   if (!key) return nullptr;
   for (auto& slot : g_live) {
     ThreadHost* th = slot.load(std::memory_order_acquire);
@@ -194,6 +209,26 @@ ThreadHost* live_find(uint32_t port) {
   }
   return nullptr;
 }
+
+// Keep the alternate stack mapped without holding the retirement lock
+// during a futex wait or /proc read. A pin protects storage, not liveness.
+struct ThreadPin {
+  ThreadHost* th;
+  explicit ThreadPin(uint32_t port) : th(nullptr) {
+    if (!port) return;
+    const uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
+    RetiredHold h;
+    th = live_find(port, key);
+    if (th) ++th->port_readers;
+  }
+  ~ThreadPin() {
+    if (!th) return;
+    RetiredHold h;
+    --th->port_readers;
+  }
+  ThreadPin(const ThreadPin&) = delete;
+  ThreadPin& operator=(const ThreadPin&) = delete;
+};
 
 // The live thread whose port has the stable key `key`. A thread's own name can be stale (a
 // thread_create_running thread's is moved away by the reply, and the name can later stand for
@@ -226,10 +261,22 @@ int32_t load(const int32_t* w) { return __atomic_load_n(w, __ATOMIC_SEQ_CST); }
   __atomic_store_n(&th->stopped, 1, __ATOMIC_SEQ_CST);
   futex(&th->stopped, FUTEX_WAKE_PRIVATE, INT32_MAX);
   // The main thread: a host leader that exits turns the process into a zombie in /proc.
+  thread_retire();
   if (gettid() == getpid())
     for (;;) pause();
-  thread_retire();
   pthread_exit(nullptr);
+}
+
+// Acknowledgement is separate from Mach suspension: a suspended thread
+// may still be completing a syscall, or have its suspension cancelled.
+void exec_park(ThreadHost* th) {
+  int32_t requested = 1;
+  if (!__atomic_compare_exchange_n(&th->exec_stop, &requested, 2, false,
+                                   __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+  const int saved = errno;
+  while (load(&th->exec_stop) == 2) futex(&th->exec_stop, FUTEX_WAIT_PRIVATE, 2);
+  if (load(&th->exec_stop) == 3) thread_end(th);
+  errno = saved;
 }
 
 // Stands still with the guest registers `uc` while the thread is suspended. Where it would
@@ -238,18 +285,19 @@ int32_t load(const int32_t* w) { return __atomic_load_n(w, __ATOMIC_SEQ_CST); }
 void park(ThreadHost* th, ucontext_t* uc) {
   int saved = errno;
   for (;;) {
+    if (load(&th->exec_stop)) exec_park(th);
     int32_t asked = 1;
     if (__atomic_compare_exchange_n(&th->terminating, &asked, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
       thread_end(th);
     th->stopped_uc = uc;
     __atomic_store_n(&th->stopped, 1, __ATOMIC_SEQ_CST);
     futex(&th->stopped, FUTEX_WAKE_PRIVATE, INT32_MAX);
-    for (int32_t c; (c = load(&th->suspend_count)) > 0 && !load(&th->terminating);)
+    for (int32_t c; (c = load(&th->suspend_count)) > 0 && !load(&th->terminating) && !load(&th->exec_stop);)
       futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
     __atomic_store_n(&th->stopped, 0, __ATOMIC_SEQ_CST);
     // A suspend between the count reaching 0 and `stopped` clearing saw the thread stopped:
     // it stays so.
-    if (load(&th->suspend_count) == 0 && !load(&th->terminating)) break;
+    if (!load(&th->suspend_count) && !load(&th->terminating) && !load(&th->exec_stop)) break;
   }
   errno = saved;
 }
@@ -576,7 +624,7 @@ inline void call_enter(ThreadHost* th, ucontext_t* uc) {
 
 inline void call_leave(ThreadHost* th, ucontext_t* uc) {
   int32_t was = __atomic_exchange_n(&th->call_state, 0, __ATOMIC_SEQ_CST);
-  if (__builtin_expect(was == 2 || load(&th->suspend_count) > 0, 0)) park(th, uc);
+  if (__builtin_expect(was == 2 || load(&th->suspend_count) > 0 || load(&th->exec_stop), 0)) park(th, uc);
   th->in_call = nullptr;
   // Fast path after the SEQ_CST exchange above: skip atomic RMWs and signal delivery when
   // no pending signal, autoreap state, or syscall restart/sigsuspend restore is active.
@@ -592,11 +640,12 @@ inline void call_leave(ThreadHost* th, ucontext_t* uc) {
 }  // namespace
 
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc) {
-  if (load(&th->suspend_count) > 0 || load(&th->terminating)) park(th, uc);
+  if (load(&th->suspend_count) > 0 || load(&th->terminating) || load(&th->exec_stop)) park(th, uc);
 }
 
-int thread_suspend_port(uint32_t port) {
-  ThreadHost* th = live_find(port);
+static int resume_pinned(ThreadHost* th);
+
+static int suspend_pinned(ThreadHost* th, uint32_t port) {
   if (!th) {
     logf("ikernel: thread_suspend: no thread of port %#x", port);
     return 4;  // KERN_INVALID_ARGUMENT
@@ -609,14 +658,26 @@ int thread_suspend_port(uint32_t port) {
     if (__atomic_compare_exchange_n(&th->call_state, &in, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ||
         in == 2)
       return 0;
-    if (syscall(SYS_tgkill, getpid(), th->host_tid, kSuspendSignal) != 0 && errno == ESRCH) return 0;
+    {
+      RetiredHold h;
+      // A retiring target must pass this lock before its TID can be reused.
+      if (!live_has(th) ||
+          (syscall(SYS_tgkill, getpid(), th->host_tid, kSuspendSignal) != 0 && errno == ESRCH)) {
+        resume_pinned(th);
+        return 4;
+      }
+    }
     struct timespec ts = {0, 2 * 1000 * 1000};
     futex(&th->stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
   }
   logf("ikernel: thread_suspend: thread %d did not stop in a second", th->host_tid);
-  __atomic_fetch_sub(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
-  futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+  resume_pinned(th);
   return 5;  // KERN_FAILURE
+}
+
+int thread_suspend_port(uint32_t port) {
+  ThreadPin pin(port);
+  return suspend_pinned(pin.th, port);
 }
 
 int thread_terminate_port(uint32_t port) {
@@ -679,10 +740,53 @@ int thread_terminate_port(uint32_t port) {
   }
 }
 
-bool thread_ending() { return g_tls_th && __atomic_load_n(&g_tls_th->terminating, __ATOMIC_ACQUIRE) != 0; }
+bool thread_ending() {
+  return g_tls_th && (load(&g_tls_th->terminating) || load(&g_tls_th->exec_stop));
+}
 
-int thread_resume_port(uint32_t port) {
-  ThreadHost* th = live_find(port);
+void exec_checkpoint() {
+  if (g_tls_th && load(&g_tls_th->exec_stop)) exec_park(g_tls_th);
+}
+
+bool stop_siblings_for_exec() {
+  if (g_live_overflow.load()) return false;
+  // Thread creation is gated, so the set can only shrink. Never wait with
+  // the retired-block lock held or carry an unpinned pointer across passes.
+  bool committed = false;
+  for (unsigned pass = 0;; ++pass) {
+    {
+      RetiredHold hold;
+      bool any = false, ready = true;
+      for (auto& slot : g_live) {
+        ThreadHost* th = slot.load();
+        if (!th || th == g_tls_th) continue;
+        any = true;
+        if (committed || load(&th->exec_stop) == 2) continue;
+        ready = false;
+        if (!pass) __atomic_store_n(&th->exec_stop, 1, __ATOMIC_SEQ_CST);
+        if (pass < 450) {
+          futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+          syscall(SYS_tgkill, getpid(), th->host_tid, kTerminateSignal);
+        }
+      }
+      if (!any) return true;
+      if (!committed && (ready || pass >= 500)) {
+        for (auto& slot : g_live) {
+          ThreadHost* th = slot.load();
+          if (!th || th == g_tls_th) continue;
+          __atomic_store_n(&th->exec_stop, ready ? 3 : 0, __ATOMIC_SEQ_CST);
+          futex(&th->exec_stop, FUTEX_WAKE_PRIVATE, INT32_MAX);
+        }
+        if (!ready) return false;
+        committed = true;
+      }
+    }
+    timespec delay{0, 2000000};
+    nanosleep(&delay, nullptr);
+  }
+}
+
+static int resume_pinned(ThreadHost* th) {
   if (!th) return 4;
   for (int32_t c = load(&th->suspend_count);;) {
     if (c <= 0) return 5;  // KERN_FAILURE: not suspended
@@ -693,8 +797,14 @@ int thread_resume_port(uint32_t port) {
   }
 }
 
+int thread_resume_port(uint32_t port) {
+  ThreadPin pin(port);
+  return resume_pinned(pin.th);
+}
+
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count) {
-  ThreadHost* th = live_find(port);
+  ThreadPin pin(port);
+  ThreadHost* th = pin.th;
   if (!th) return 4;
   constexpr uint32_t kWords = 68;   // ARM_THREAD_STATE64_COUNT
   constexpr uint32_t kExcWords = 4; // ARM_EXCEPTION_STATE64_COUNT (far: u64, esr: u32, exception: u32)
@@ -717,13 +827,13 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
     uc = th->in_call;
   } else {
     if (load(&th->suspend_count) <= 0) {
-      if (thread_suspend_port(port) != 0) return 5;
+      if (suspend_pinned(th, port) != 0) return 5;
       temp_suspended = true;
     }
     uc = load(&th->stopped) ? th->stopped_uc : __atomic_load_n(&th->in_call, __ATOMIC_ACQUIRE);
   }
   if (!uc) {
-    if (temp_suspended) thread_resume_port(port);
+    if (temp_suspended) resume_pinned(th);
     return 5;
   }
   auto& m = uc->uc_mcontext;
@@ -736,14 +846,14 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
       out[128] = th->fast_fpsr;
       out[129] = th->fast_fpcr;
     } else if (!fp) {
-      if (temp_suspended) thread_resume_port(port);
+      if (temp_suspended) resume_pinned(th);
       return 5;
     } else {
       memcpy(out, fp->vregs, sizeof fp->vregs);
       out[128] = fp->fpsr;
       out[129] = fp->fpcr;
     }
-    if (temp_suspended) thread_resume_port(port);
+    if (temp_suspended) resume_pinned(th);
     out[130] = out[131] = 0;
     *count = 132;
     return 0;
@@ -757,7 +867,7 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   st[32] = m.pc;
   uint32_t tail[2] = {static_cast<uint32_t>(m.pstate), 1};
   memcpy(&st[33], tail, 8);
-  if (temp_suspended) thread_resume_port(port);
+  if (temp_suspended) resume_pinned(th);
   if (head) {
     out[0] = 6;  // ARM_THREAD_STATE64
     out[1] = kWords;
@@ -850,10 +960,10 @@ static UsageBucket g_usage[1024]{};
 
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count) {
   if (!out || !count) return 4;
-  ThreadHost* th = (port && g_tls_th &&
-                    __atomic_load_n(&g_tls_th->thread_port, __ATOMIC_ACQUIRE) == port)
-                       ? g_tls_th
-                       : live_find(port);
+  ThreadHost* th = port && g_tls_th && __atomic_load_n(&g_tls_th->thread_port, __ATOMIC_ACQUIRE) == port
+                       ? g_tls_th : nullptr;
+  ThreadPin pin(th ? 0 : port);
+  if (!th) th = pin.th;
   if (!th) return 4;  // KERN_INVALID_ARGUMENT
 
   const bool self = (th == g_tls_th);
@@ -981,7 +1091,7 @@ void thread_retire() {
   if (g_nretired == kMaxRetired) {
     // Full: give back the ones whose threads are gone.
     for (int i = 0; i < g_nretired;) {
-      if (thread_gone(g_retired[i].tid)) {
+      if (!reinterpret_cast<ThreadHost*>(g_retired[i].base)->port_readers && thread_gone(g_retired[i].tid)) {
         munmap(reinterpret_cast<void*>(g_retired[i].base), ThreadHost::kStackSize);
         g_retired[i] = g_retired[--g_nretired];
       } else {
@@ -996,6 +1106,12 @@ void threads_retired_reset() {
   // After fork: the list's lock may have been held by a thread that is not here. The
   // blocks listed are threads' of the parent, gone here: the next new threads take them.
   new (&g_retired_lock) Lock();
+  // No parent reader survives the fork in this child.
+  for (int i = 0; i < g_nretired; ++i)
+    reinterpret_cast<ThreadHost*>(g_retired[i].base)->port_readers = 0;
+  if (g_tls_th) g_tls_th->port_readers = 0;
+  g_live_overflow.store(false);
+  if (g_tls_th) g_tls_th->exec_stop = 0;
   // The threads of the parent but this one are not here.
   for (auto& slot : g_live)
     if (slot.load() != g_tls_th) slot.store(nullptr);
@@ -1073,6 +1189,8 @@ ThreadHost* thread_prepare() {
   th->can_restart = 0;
   th->thread_port_key = 0;
   th->location_wait = nullptr;
+  th->port_readers = 0;
+  th->exec_stop = 0;
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -1685,7 +1803,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     errno = saved_errno;
     if (handled) return;
   }
-  // A fault accessing a guest word in store32 or cas32 returns -1.
+  // Fault-contained guest copies and word operations return -1 on a remaining fault.
   if ((sig == SIGSEGV || sig == SIGBUS) &&
       pc >= reinterpret_cast<uint64_t>(idroid_guest_word_fault_lo) &&
       pc < reinterpret_cast<uint64_t>(idroid_guest_word_fault_hi)) {

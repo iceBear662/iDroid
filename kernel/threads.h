@@ -44,11 +44,12 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a);
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a);
 trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a);
 
-// In a new process (fork) or after exec: forget the workqueue and workers of
-// the old image (their host threads are gone).
+// In a fork child the parent locks may still be owned by absent threads.
 void reset_after_fork();
-// exec: other guest threads of the process end.
-void kill_others();
+// On success guest creation remains closed until reset_after_exec.
+// Failure releases any paused siblings before returning.
+bool kill_others();
+void reset_after_exec();
 
 // iOS's quality of service as the host's niceness (--no-qos-nice: off): a workqueue thread
 // serving background or maintenance work runs at nice +6, utility at +2, the rest at the

@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <bitset>
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
@@ -536,16 +537,56 @@ int guest_env(const char* gpath, const char** out) {
   return n;
 }
 
-// `extra`: strings appended to the copy (--guest-env, for every program's environment).
-char** copy_strings(uint64_t arr, const char* const* extra = nullptr, int nextra = 0) {
-  const uint64_t* v = reinterpret_cast<const uint64_t*>(arr);
-  size_t n = 0;
-  while (v && v[n]) ++n;
-  char** r = static_cast<char**>(calloc(n + nextra + 1, sizeof(char*)));
-  for (size_t i = 0; i < n; ++i) r[i] = strdup(reinterpret_cast<const char*>(v[i]));
-  for (int i = 0; i < nextra; ++i) r[n + i] = strdup(extra[i]);
-  return r;
-}
+// Snapshot both vectors before changing credentials, descriptors or the
+// current image. Charge pointer slots too, so empty strings cannot exhaust
+// host memory. Do not read past a 4 KiB boundary looking for a terminator.
+struct ExecInputs {
+  size_t left = 1048576;  // kern.argmax
+  std::vector<std::string> strings;
+  std::vector<char*> args, env;
+
+  int read(uint64_t array) {
+    if (!array) return 0;
+    for (;;) {
+      uint64_t src;
+      if (!guest_read(&src, array, sizeof src)) return d::EFAULT_;
+      if (!src) return 0;
+      if (left <= sizeof src) return d::E2BIG_;
+      left -= sizeof src;
+      array += sizeof src;
+      std::string& str = strings.emplace_back();
+      for (;;) {
+        if (!left) return d::E2BIG_;
+        char chunk[128];
+        const size_t n = std::min({left, sizeof chunk, size_t(4096 - (src & 4095))});
+        if (!guest_read(chunk, src, n)) return d::EFAULT_;
+        const size_t len = strnlen(chunk, n);
+        str.append(chunk, len);
+        if (len < n) {
+          left -= len + 1;
+          break;
+        }
+        src += n;
+        left -= n;
+      }
+    }
+  }
+
+  int snapshot(uint64_t av, uint64_t ev, const char* program) {
+    if (int e = read(av)) return e;
+    const size_t argc = strings.size();
+    if (int e = read(ev)) return e;
+    const char* extra[18];
+    const int n = guest_env(program, extra);
+    for (int i = 0; i < n; ++i) strings.emplace_back(extra[i]);
+    // Pointers are stable only after the last string has been appended.
+    for (size_t i = 0; i < strings.size(); ++i)
+      (i < argc ? args : env).push_back(strings[i].data());
+    args.push_back(nullptr);
+    env.push_back(nullptr);
+    return 0;
+  }
+};
 
 const int kSigMap[][2] = {  // Darwin, Linux (those that differ)
     {7, 0} /*SIGEMT*/, {10, SIGBUS}, {12, SIGSYS}, {16, SIGURG}, {17, SIGSTOP}, {18, SIGTSTP},
@@ -960,7 +1001,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
 // true (execve / POSIX_SPAWN_SETEXEC), NOTE_EXEC is published atomically with the new dyld
 // info so observers never see stale pre-exec or cleared state.
 [[noreturn]] void exec_image_impl(const char* path_in, const char* invoked_path, const char* const* argv_in,
-                                  const char* const* envp_in, bool notify_exec) {
+                                  const char* const* envp_in, bool notify_exec, ExecInputs* inputs = nullptr) {
   // Copy everything that may live in the old image first.
   char path_buf[path::kMax];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
@@ -973,6 +1014,7 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   char** envp = static_cast<char**>(calloc(nenv + 1, sizeof(char*)));
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
+  if (inputs) *inputs = {};  // never unwind through the old image
   diskimage::ExecRequest request;
   const bool hdiutil = diskimage::plan_exec(path_buf, argv, request);
   if (hdiutil) snprintf(path_buf, sizeof path_buf, "/bin/sh");
@@ -1253,7 +1295,22 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   th->thread_port_key = ipc::kobject_key(th->thread_port, mig::Kobj::kThread);
 
   uint64_t lo, hi;
-  auto stack = [&] { return loader::build_stack(exe, resolved, argc, argv, envp, &lo, &hi, th->thread_port); };
+  auto stack = [&] {
+    const auto initial = loader::build_stack(exe, resolved, argc, argv, envp, &lo, &hi, th->thread_port);
+    if (!initial) {
+      // The old image is gone. Report failure as for an executable mapping
+      // failure, never enter dyld with an invalid stack.
+      {
+        shm::Hold h(g->lock);
+        self().spawn_err = d::E2BIG_;
+      }
+      self().spawn_state.store(2, std::memory_order_release);
+      shm::futex_wake_all(&self().spawn_state);
+      on_exit(127 << 8);
+      _exit(127);
+    }
+    return initial;
+  };
   uint64_t sp = hdiutil ? 0 : stack();
   loader::Image dyld;
   if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) {
@@ -1285,6 +1342,12 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     sp = stack();
   }
 
+  // The guest stack owns its copies. Entering dyld never unwinds this
+  // host frame, so release the private vectors explicitly.
+  for (int i = 0; i < argc; ++i) free(argv[i]);
+  free(argv);
+  for (int i = 0; i < nenv; ++i) free(envp[i]);
+  free(envp);
   ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", resolved, (unsigned long long)dyld.entry,
        (unsigned long long)sp);
   threads::GuestRegs r{};
@@ -1793,11 +1856,11 @@ void shed_under_pressure() {
 
 // Copies a NUL-terminated guest path via trap::copy_in (page-bounded so a string
 // ending before an unmapped page is read cleanly).
-int copy_in_spawn_path(uint64_t p, char out[1024]) {
+int copy_in_spawn_path(uint64_t p, char* out, size_t limit = 1024) {
   if (!p) return d::EFAULT_;
   size_t len = 0;
-  while (len < 1024) {
-    const size_t n = std::min<size_t>(1024 - len, 4096 - ((p + len) & 4095));
+  while (len < limit) {
+    const size_t n = std::min<size_t>(limit - len, 4096 - ((p + len) & 4095));
     if (!trap::copy_in(out + len, p + len, n)) return d::EFAULT_;
     if (memchr(out + len, 0, n)) return 0;
     len += n;
@@ -1900,14 +1963,15 @@ int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
 // then tells the guest, which reaps them) and ends their tasks. Returns whether this
 // process has children that run.
 static bool poll_children(bool* exiting = nullptr) {
-  struct Child { int slot; pid_t host; int32_t pid; bool detached; };
+  struct Child { int slot; pid_t host; int32_t pid; bool detached, adopted; };
   static thread_local Child kids[kMaxProcs];
   struct Retired { int slot, task; int32_t pid; };
   static thread_local Retired retired[kMaxProcs];
   struct Stray { int idx; int32_t host; };
   Stray strays[kStrays];
   int n = 0, nretired = 0, nstrays = 0;
-  bool running = false, has_adopted = false;
+  bool running = false;
+  int adopted = 0;
   Wakes retired_wakes;  // the EVFILT_PROC watchers of the retired processes
   // One thread of pid 1 at a time collects strays, so a record is freed only by the thread
   // that collected its child.
@@ -1986,8 +2050,8 @@ static bool poll_children(bool* exiting = nullptr) {
         continue;
       }
       if (exiting && (p.exit_reported || p.killed)) *exiting = true;
-      has_adopted |= p.auto_collect;
-      kids[n++] = {k, p.host_pid, p.pid, p.auto_collect && !g->subreaper && g_self == 0};
+      adopted += p.auto_collect;
+      kids[n++] = {k, p.host_pid, p.pid, p.auto_collect && !g->subreaper && g_self == 0, p.auto_collect};
     }
   }
   for (int i = 0; i < nretired; ++i) finish_cleanup(retired[i].slot, retired[i].task, retired[i].pid);
@@ -2027,14 +2091,19 @@ static bool poll_children(bool* exiting = nullptr) {
   // Probe once for a group of live children without consuming any status.
   // Adoption and cleanup above must still run. Adopted children can require
   // an exact ECHILD check even when no new exit is observable.
-  if (n > 1 && !has_adopted) {
+  // One orphan must not disable the group probe for all of launchd's
+  // other children. On a failed probe or any exit, do the full scan.
+  bool only_adopted = false;
+  if (n - adopted > 1) {
     siginfo_t any{};
     if (waitid(P_ALL, 0, &any, WEXITED | WNOHANG | WNOWAIT) == 0 && !any.si_pid) {
       running = true;
-      n = 0;
+      if (!adopted) n = 0;
+      else only_adopted = true;
     }
   }
   for (int i = 0; i < n; ++i) {
+    if (only_adopted && !kids[i].adopted) continue;
     siginfo_t si{};
     // First observe death without consuming any status owned by guest wait4.
     int result = waitid(P_PID, static_cast<id_t>(kids[i].host), &si, WEXITED | WNOHANG | WNOWAIT);
@@ -2184,6 +2253,45 @@ int await_suspended_image(Proc& child, pid_t host, std::chrono::nanoseconds time
 }
 }  // namespace
 
+// A guest exec does not cross a Linux exec boundary. Enumerate occupied
+// slots, including high dup targets, instead of doing 1024 unconditional
+// close attempts. File actions have already run. Keep the old low-fd policy
+// and leave private high CLOEXEC handles to their owner or close_exec_pipes.
+using SpawnKeep = std::bitset<fileport::kOpenFiles>;
+
+template<class Drop>
+static void close_unlisted(const SpawnKeep& keep, Drop drop) {
+  auto consider = [&](int fd) {
+    if (fd < 0 || static_cast<size_t>(fd) >= keep.size() || fd == kLogFd || keep[fd]) return;
+    if (fd >= 1024) {
+      int flags = fcntl(fd, F_GETFD);
+      if (flags < 0 || (flags & FD_CLOEXEC) || fileport::is_endpoint(fd) ||
+          is_image_fd(fd) || gpu::is_host_pidfd(fd)) return;
+    }
+    drop(fd);
+  };
+  DIR* dir = opendir("/proc/self/fd");
+  if (dir) {
+    int own = dirfd(dir);
+    for (;;) {
+      errno = 0;
+      dirent* e = readdir(dir);
+      if (!e) {
+        bool complete = errno == 0;
+        closedir(dir);
+        if (complete) return;
+        break;
+      }
+      if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+      int fd = atoi(e->d_name);
+      if (fd != own) consider(fd);
+    }
+  }
+  // EMFILE, unavailable procfs, or an interrupted directory read.
+  for (int fd = 0; fd < static_cast<int>(keep.size()); ++fd)
+    if (fd >= 1024 || fcntl(fd, F_GETFD) >= 0) consider(fd);
+}
+
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
@@ -2257,7 +2365,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (a[2]) {
     if (desc[8] >= 48 && desc[9] && vm::range_in_guest(desc[9], 48)) {
       // _posix_spawn_coalition_info: two 24-byte entries (resource, jetsam), psci_id at +0.
-      const uint8_t* ci = reinterpret_cast<const uint8_t*>(desc[9]);
+      uint8_t ci[48];
+      if (!guest_read(ci, desc[9], sizeof ci)) return trap::Sys::fail(d::EFAULT_);
       memcpy(&spawn_coal[0], ci, 8);
       memcpy(&spawn_coal[1], ci + 24, 8);
     }
@@ -2269,11 +2378,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       // libsandbox) rather than built-in kernel profiles applied at exec; skipping
       // sandbox_spawnattrs_t lets secinitd + user containermanagerd assign the user's
       // container and apply App Sandbox after exec.
-      const uint8_t* mx = reinterpret_cast<const uint8_t*>(desc[7]);
-      int32_t count;
-      memcpy(&count, mx + 4, 4);
+      uint32_t hdr[2];
+      if (!guest_read(hdr, desc[7], sizeof hdr)) return trap::Sys::fail(d::EFAULT_);
+      const int32_t count = static_cast<int32_t>(hdr[1]);
+      if (count < 0 || count > 4096 || uint64_t(count) > (desc[6] - 8) / 144)
+        return trap::Sys::fail(d::EINVAL_);
       for (int32_t i = 0; i < count && 8 + (i + 1) * 144ull <= desc[6]; ++i) {
-        const uint8_t* ent = mx + 8 + i * 144ull;
+        uint8_t ent[144];
+        if (!guest_read(ent, desc[7] + 8 + i * 144ull, sizeof ent)) return trap::Sys::fail(d::EFAULT_);
         if (!strncmp(reinterpret_cast<const char*>(ent), "Sandbox", 128)) {
           spawn_sandbox = true;
           uint64_t sdata = 0, slen = 0;
@@ -2281,19 +2393,19 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           memcpy(&slen, ent + 136, 8);
           if (sdata && slen > 0x50 && vm::range_in_guest(sdata, 0x51)) {
             uint32_t clen = 0;
-            memcpy(&clen, reinterpret_cast<const void*>(sdata + 0x0c), 4);
+            if (!guest_read(&clen, sdata + 0x0c, 4)) return trap::Sys::fail(d::EFAULT_);
             if (clen > 0 && clen < sizeof(spawn_container) && 0x50ull + clen <= slen &&
                 vm::range_in_guest(sdata + 0x50, clen)) {
-              memcpy(spawn_container, reinterpret_cast<const void*>(sdata + 0x50), clen);
+              if (!guest_read(spawn_container, sdata + 0x50, clen)) return trap::Sys::fail(d::EFAULT_);
               spawn_container[clen] = 0;
             } else {
-              const char* cp = reinterpret_cast<const char*>(sdata + 0x50);
-              if (cp[0] == '/') {
-                uint64_t maxn = slen - 0x50;
-                if (maxn >= sizeof(spawn_container)) maxn = sizeof(spawn_container) - 1;
-                size_t n = strnlen(cp, static_cast<size_t>(maxn));
-                memcpy(spawn_container, cp, n);
-                spawn_container[n] = 0;
+              char first;
+              if (!guest_read(&first, sdata + 0x50, 1)) return trap::Sys::fail(d::EFAULT_);
+              if (first == '/') {
+                const size_t limit = std::min<uint64_t>(slen - 0x50, sizeof spawn_container - 1);
+                const int err = copy_in_spawn_path(sdata + 0x50, spawn_container, limit);
+                if (err && err != d::ENAMETOOLONG_) return trap::Sys::fail(err);
+                spawn_container[limit] = 0;
               }
             }
           }
@@ -2302,16 +2414,35 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
     if (desc[10] >= 16 && desc[11]) {
       // _posix_spawn_persona_info: id, flags, uid, gid, ...
-      memcpy(persona, reinterpret_cast<void*>(desc[11]), 16);
+      if (!guest_read(persona, desc[11], sizeof persona)) return trap::Sys::fail(d::EFAULT_);
       have_persona = true;
       ILOG(kLoad, "posix_spawn %s: persona id %u flags %#x uid %u gid %u", gpath, persona[0], persona[1],
            persona[2], persona[3]);
     }
   }
+  // Finish guest reads before publishing a child or changing any port.
+  std::vector<uint8_t> port_actions;
+  if (pa && desc[4]) {
+    uint32_t hdr[2];
+    if (desc[4] < sizeof hdr) return trap::Sys::fail(d::EINVAL_);
+    if (!guest_read(hdr, pa, sizeof hdr)) return trap::Sys::fail(d::EFAULT_);
+    if (hdr[1] > 4096 || hdr[1] > (desc[4] - sizeof hdr) / 24) return trap::Sys::fail(d::EINVAL_);
+    port_actions.resize(hdr[1] * 24);
+    if (!guest_read(port_actions.data(), pa + sizeof hdr, port_actions.size())) return trap::Sys::fail(d::EFAULT_);
+  }
   bool setexec = flags & 0x40;
+  if (!setexec && a[0] && !vm::range_in_guest(a[0], sizeof(int32_t))) return trap::Sys::fail(d::EFAULT_);
   const bool want_setpgroup = (flags & 0x02) && !(flags & 0x400);
   if (want_setpgroup && spawn_pgroup < 0) return trap::Sys::fail(d::EINVAL_);
-  if (setexec && !trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
+  ExecInputs inputs;
+  if (int e = inputs.snapshot(a[3], a[4], canonical)) return trap::Sys::fail(e);
+  if (setexec) {
+    if (!trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
+    if (!threads::kill_others()) {
+      trap::end_open_exec();
+      return trap::Sys::fail(d::EBUSY_);
+    }
+  }
   if (want_setpgroup) {
     if (setexec) {
       // XNU ends the process when SETEXEC cannot set the group (tests/abi/spawn_group.c).
@@ -2340,11 +2471,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (!setexec) {
     if (int err = start_reaper()) return trap::Sys::fail(err);
   }
-  char** argv = copy_strings(a[3]);
+  char** argv = inputs.args.data();
   const char* spawn_path = canonical;
-  const char* added[18];
-  const int nadded = guest_env(spawn_path, added);
-  char** envp = copy_strings(a[4], added, nadded);
+  char** envp = inputs.env.data();
   if (!spawn_container[0] && envp) {
     // Fallback when launchd/runningboardd passes the app's Data container via
     // CFFIXED_USER_HOME or HOME without sandbox_spawnattrs_setcontainer.
@@ -2435,11 +2564,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (!setexec) ipc::set_task_comm(slot, spawn_path);
 
   // Port actions: special ports for the child (TASK_BOOTSTRAP_PORT, ...).
-  if (pa) {
-    int count;
-    memcpy(&count, reinterpret_cast<uint8_t*>(pa) + 4, 4);
-    for (int i = 0; i < count && i < 4096; ++i) {  // a job with many services has hundreds (watch ports)
-      const uint8_t* act = reinterpret_cast<const uint8_t*>(pa) + 8 + i * 24;
+  if (!port_actions.empty()) {
+    for (size_t i = 0; i < port_actions.size(); i += 24) {
+      const uint8_t* act = port_actions.data() + i;
       int type, which;
       uint32_t port;
       memcpy(&type, act, 4);
@@ -2457,18 +2584,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
 
-  auto finish = [&](trap::Sys result) {
-    for (char** s = argv; *s; ++s) free(*s);
-    for (char** s = envp; *s; ++s) free(*s);
-    free(argv);
-    free(envp);
-    return result;
-  };
+  std::vector<uint8_t>().swap(port_actions);
   pid_t host = setexec ? 0 : fork_guest();
   if (host < 0) {
     int e = errno;
     discard_child(pslot, slot, pid);
-    return finish(trap::Sys::fail(d::err(e)));
+    return trap::Sys::fail(d::err(e));
   }
   if (host > 0) {
     Wakes published;
@@ -2498,23 +2619,23 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
             child.spawn_pending = false;
           }
           shm::wake_all(&self().child_events);
-          return finish(pr);
+          return pr;
         }
       }
     }
     Proc& child = g->procs[pslot];
     if (flags & 0x80) {
       if (int error = await_suspended_image(child, host, std::chrono::seconds(30)))
-        return finish(trap::Sys::fail(error));
+        return trap::Sys::fail(error);
     }
     if ((flags & 0x80) || want_setpgroup) {
       shm::Hold h(g->lock);
       child.spawn_pending = false;
     }
     shm::wake_all(&self().child_events);
-    if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
+    if (a[0] && !guest_write(a[0], &pid, sizeof pid)) return trap::Sys::fail(d::EFAULT_);
     ILOG(kTrap, "  posix_spawn %s -> pid %d (host %d, task %d)", gpath, pid, host, slot);
-    return finish(trap::Sys::ok());
+    return trap::Sys::ok();
   }
 
   // Child (or exec in place).
@@ -2537,7 +2658,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     set_cwd(path::process_cwd());
   }
   // File actions (copied and validated in the parent before fork/exec).
-  bool keep[1025] = {};
+  SpawnKeep keep{};
   const size_t fa_count = fa_actions.size() / 1040;
   for (size_t i = 0; i < fa_count; ++i) {
     const uint8_t* act = fa_actions.data() + i * 1040;
@@ -2550,9 +2671,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       int nfd;
       memcpy(&nfd, act + 8, 4);
       if (fileport::is_endpoint(nfd) || is_image_fd(nfd) || gpu::is_host_pidfd(nfd)) continue;
-      if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
-    } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
-    // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop
+      if (nfd >= 0 && static_cast<size_t>(nfd) < keep.size()) keep[nfd] = true;
+    } else if (fd >= 0 && static_cast<size_t>(fd) < keep.size() && type != 1) keep[fd] = true;
+    // SETEXEC still has the old queues during file actions: drop
     // the old socket or kqueue association on close or replacement.
     if (type == 1) {
       if (setexec) kevent::fd_gone(fd);
@@ -2615,12 +2736,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   // exec_image() does not return, so release the host heap snapshot before entering it.
   std::vector<uint8_t>().swap(fa_actions);
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
-    for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd) {
-        if (setexec) kevent::fd_gone(fd);
-        trap::net_fd_closed(fd);
-        trap::close_guest_slot(fd);
-      }
+    close_unlisted(keep, [setexec](int fd) {
+      if (setexec) kevent::fd_gone(fd);
+      trap::net_fd_closed(fd);
+      trap::close_guest_slot(fd);
+    });
   }
   if (flags & 0x400) (void)proc::setsid();  // POSIX_SPAWN_SETSID
   else if (want_setpgroup && !setexec) (void)proc::setpgid(0, spawn_pgroup);  // also set by the parent
@@ -2635,11 +2755,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     // workqueue pool to the new one: those workers' stacks belong to the replaced
     // image. Otherwise a request from the new image (xpcproxy -> WeatherMenu) can
     // wake an old idle worker and fault while it fills its event list.
-    threads::reset_after_fork();
+    kevent::reset_after_exec();
+    threads::reset_after_exec();
+    trap::reset_sync_after_fork();
   }
   if (spawn_proc_type) g_proc_type = spawn_proc_type;
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image_impl(gpath, gpath, argv, envp, setexec);
+  exec_image_impl(gpath, gpath, argv, envp, setexec, &inputs);
 }
 
 // fork(): the child is a copy of this process (the host's fork) with only the calling
@@ -2737,34 +2859,34 @@ trap::Sys fork() {
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
 }
 
-static void prepare_exec_replace() {
-  // Other threads of the old image end with it (exec keeps only the calling thread).
+static bool prepare_exec_replace() {
   stay_if_ending();
-  threads::kill_others();
-  threads::reset_after_fork();
+  if (!threads::kill_others()) {
+    trap::end_open_exec();
+    return false;
+  }
   kevent::reset_after_exec();
+  threads::reset_after_exec();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   trap::necp_reset(trap::NecpReset::Exec);
+  return true;
 }
 
 // execve(path, argv, envp)
 trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char hpath[path::kMax], canonical[path::kMax];
-  const char* gpath = reinterpret_cast<const char*>(a[0]);
   char invoked[path::kMax];
-  snprintf(invoked, sizeof invoked, "%s", gpath);
-  if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
+  if (int e = copy_in_spawn_path(a[0], invoked, sizeof invoked)) return trap::Sys::fail(e);
+  if (int e = path::resolve(invoked, true, hpath, canonical)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
+  ExecInputs inputs;
+  if (int e = inputs.snapshot(a[1], a[2], canonical)) return trap::Sys::fail(e);
   if (!trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
-  char** argv = copy_strings(a[1]);
-  const char* added[18];
-  const int nadded = guest_env(canonical, added);
-  char** envp = copy_strings(a[2], added, nadded);
-  prepare_exec_replace();
-  exec_image_impl(canonical, invoked, argv, envp, true);
+  if (!prepare_exec_replace()) return trap::Sys::fail(d::EBUSY_);
+  exec_image_impl(canonical, invoked, inputs.args.data(), inputs.env.data(), true, &inputs);
 }
 
 void exec_replace(const char* gpath_in, const char* const* argv) {
@@ -2775,7 +2897,7 @@ void exec_replace(const char* gpath_in, const char* const* argv) {
   env[n++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
   n += guest_env(canonical, env + n);
   env[n] = nullptr;
-  prepare_exec_replace();
+  if (!prepare_exec_replace()) return;
   exec_image_impl(canonical, gpath_in, argv, env, true);
 }
 
@@ -3602,8 +3724,12 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
     if (result.err || !result.v0) return result;
     if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;
     if (WIFEXITED(st) || WIFSIGNALED(st)) add_children_usage(ru);  // whether asked for or not
-    if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &st, 4);
-    if (a[3]) d::rusage_from_linux(ru, reinterpret_cast<void*>(a[3]));
+    if (a[1] && !guest_write(a[1], &st, sizeof st)) return trap::Sys::fail(d::EFAULT_);
+    if (a[3]) {
+      struct rusage guest_ru{};
+      d::rusage_from_linux(ru, &guest_ru);
+      if (!guest_write(a[3], &guest_ru, sizeof guest_ru)) return trap::Sys::fail(d::EFAULT_);
+    }
     return result;
   }
 }

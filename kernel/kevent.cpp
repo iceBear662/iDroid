@@ -192,7 +192,7 @@ void untrack_edge_fd_locked(int fd) {
     }
   }
 }
-// One past the highest knote slot this process has used (slots are handed out lowest
+// One past the highest live or still awaited knote slot (slots are handed out lowest
 // first, so the used ones sit at the bottom): what a scan of the table has to cover. The
 // table is megabytes; a process has tens to hundreds of knotes.
 int g_knote_end;
@@ -327,8 +327,10 @@ uint64_t g_timer_wake_mono_ns = UINT64_MAX;
 std::atomic<uint64_t> g_ever_tracked_fd[kSockBits / 64];
 std::atomic<int> g_nwaiting_atomic{0};
 std::atomic<uint32_t> g_timer_seq{0};
+using WorkerRetry = void (*)();
+std::atomic<WorkerRetry> g_worker_retry{nullptr};
 pthread_t g_timer_thread;
-bool g_threads_started = false;
+unsigned g_helpers_started = 0;  // timer, epoll, process observer, under g_lock
 bool g_wl_watch_armed = false;  // guarded by g_lock: run wl_watchdog() while workloops are active
 
 inline void mark_tracked_fd(int fd) {
@@ -751,6 +753,7 @@ int free_knote() {
     }
   for (int j = 0; j < g_free_knote_hint; ++j)
     if (!g_knotes[j].used) {
+      if (j >= g_knote_end) g_knote_end = j + 1;
       g_free_knote_hint = j + 1;
       return j;
     }
@@ -812,6 +815,14 @@ void pw_remove(int i) {
   proc::unwatch_proc(pid);
 }
 
+// A sync waiter can outlive EV_DELETE. Keep its slot in the reset range
+// until it returns, even when a burst of registrations has drained.
+void trim_knote_tail() {
+  while (g_knote_end > 0 && !g_knotes[g_knote_end - 1].used && !g_wl_waiters[g_knote_end - 1])
+    --g_knote_end;
+  if (g_free_knote_hint > g_knote_end) g_free_knote_hint = g_knote_end;
+}
+
 void detach_knote(int i) {
   Knote& k = g_knotes[i];
   if (!k.used) return;
@@ -827,6 +838,7 @@ void detach_knote(int i) {
   k.kq_next = 0;
   k.used = false;
   if (i < g_free_knote_hint) g_free_knote_hint = i;
+  if (i + 1 == g_knote_end) trim_knote_tail();
 }
 
 // The thread holding a workloop's drain lock right now (0: free), read from the dispatch
@@ -836,7 +848,7 @@ uint32_t wl_lock_owner(int kq) {
     Knote& k = g_knotes[cur - 1];
     if (k.kev.filter == EVFILT_WORKLOOP && (k.kev.fflags & NOTE_WL_THREAD_REQUEST) && k.kev.ext[1]) {
       uint64_t cur_v;
-      memcpy(&cur_v, reinterpret_cast<void*>(k.kev.ext[1]), 8);
+      if (!guest_read(&cur_v, k.kev.ext[1], 8)) return 0;
       uint32_t o = static_cast<uint32_t>(cur_v) & ~3u;
       return o ? (o | 3u) : 0;
     }
@@ -888,6 +900,7 @@ void advance_periods(Knote& k, uint64_t now) {
 }
 
 void* timer_main(void*) {
+  uint64_t retry_at = 0;
   uint64_t watchdog_at = 0;
   uint64_t network_at = 0;
   while (true) {
@@ -920,6 +933,19 @@ void* timer_main(void*) {
           has_guest_timer = true;
           if (k.deadline < next) next = k.deadline;
         }
+      }
+      if (g_worker_retry.load(std::memory_order_acquire)) {
+        if (!retry_at) retry_at = now + ns_to_abs(100000000);
+        if (now >= retry_at) {
+          retry_at = 0;
+          // Same queue -> worker lock order as normal activation. A new
+          // failure re-arms the callback, never loops inside this pass.
+          if (auto retry = g_worker_retry.exchange(nullptr, std::memory_order_acq_rel)) retry();
+        } else if (retry_at < next) {
+          next = retry_at;
+        }
+      } else {
+        retry_at = 0;
       }
       if (g_wl_watch_armed) {
         if (watchdog_at == 0) {
@@ -1095,13 +1121,24 @@ void* proc_main(void*) {
   return nullptr;
 }
 
-void start_threads() {
-  if (g_threads_started) return;
-  g_threads_started = true;
-  g_epoll = epoll_create1(EPOLL_CLOEXEC);
-  create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr);
-  create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr);
-  create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr);
+int start_threads() {
+  // Resume partial startup without duplicating a surviving helper. The
+  // timer also services event-worker retries when the system is short of threads.
+  if (g_helpers_started == 0) {
+    if (int e = create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr)) return e;
+    ++g_helpers_started;
+  }
+  if (g_helpers_started == 1) {
+    if (g_epoll < 0) g_epoll = epoll_create1(EPOLL_CLOEXEC);
+    if (g_epoll < 0) return errno;
+    if (int e = create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr)) return e;
+    ++g_helpers_started;
+  }
+  if (g_helpers_started == 2) {
+    if (int e = create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr)) return e;
+    ++g_helpers_started;
+  }
+  return 0;
 }
 
 void kick_timers() {
@@ -1161,7 +1198,7 @@ void timer_set(int i) {
     uint64_t want_ns = k.deadline > now_abs ? abs_to_ns(k.deadline - now_abs) : 0;
     if (want_ns > 1000000000ull) want_ns = 1000000000ull;
     const uint64_t want_mono = saturating_add(now_mono, want_ns);
-    if (!g_threads_started || k.deadline < g_timer_next_deadline ||
+    if (!g_helpers_started || k.deadline < g_timer_next_deadline ||
         g_timer_next_deadline <= now_abs || want_mono < g_timer_wake_mono_ns ||
         g_timer_wake_mono_ns <= now_mono) {
       g_timer_next_deadline = k.deadline;
@@ -1491,11 +1528,8 @@ int apply(int kq, const Kev& c) {
 
 // Produces the event for an active knote; false if it is no longer active.
 // The debounce check of workloop changes: *addr & mask must still be value.
-bool wl_stale(const Kev& c) {
-  uint64_t addr = c.ext[1];
-  if (!addr) return false;
-  uint64_t cur;
-  memcpy(&cur, reinterpret_cast<void*>(addr), 8);
+bool wl_stale(const Kev& c, uint64_t cur) {
+  if (!c.ext[1]) return false;
   uint64_t mask = c.ext[2];  // XNU: (value at addr & mask) != (expected & mask); 0 never stale
   return (cur & mask) != (c.ext[3] & mask);
 }
@@ -1582,32 +1616,30 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         uint64_t buf = k.kev.ext[0];
         uint32_t cap = static_cast<uint32_t>(k.kev.ext[1]);
         uint64_t opts = k.kev.fflags | 0x4 /*LARGE*/;
-        if (!cap && data_top) {
-          cap = static_cast<uint32_t>(*data_top - data_bottom);
-          buf = data_bottom;  // filled from the bottom, then moved to the top
+        const bool use_data = !k.kev.ext[1] && data_top;
+        if (use_data) {
+          const uint64_t room = *data_top >= data_bottom ? *data_top - data_bottom : 0;
+          cap = room > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(room);
+          buf = data_bottom;
         }
         temp_unlock();
         uint32_t got = 0;
         bool more = false;
-        uint64_t r = ipc::receive_into(name, opts, buf, cap, &got, &member, &more);
+        uint64_t* cursor = stack_data && use_data ? data_top : nullptr;
+        uint64_t r = ipc::receive_into(name, opts, buf, cap, &got, &member, &more, cursor);
         if (r == 0x10004003 || r == 0x10004002 || r == 0x10004009) {
           g_lock.lock();
           k.active = (r == 0x10004003) && (k.activations != seen);
           sync_active(i);
           return false;
         }
-        if (r == 0 && stack_data && !k.kev.ext[1] && data_top) {
-          uint32_t full = got + 68;
-          uint64_t dst = (*data_top - full) & ~7ull;
-          memmove(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(buf), full);
-          buf = dst;
-          *data_top = dst;
-        }
+        const bool delivered = r == 0 || r == ipc::MACH_RCV_BODY_VM_SPACE;
+        if (delivered && cursor) buf = *cursor;
         if (r) ILOG(kMissing, "machport knote %#x: receive %#llx (cap %u got %u, stack %d, ext %#llx/%#llx)", name,
                     (unsigned long long)r, cap, got, stack_data, (unsigned long long)k.kev.ext[0], (unsigned long long)k.kev.ext[1]);
         out->fflags = static_cast<uint32_t>(r);
-        out->ext[0] = r == 0 ? buf : 0;
-        out->ext[1] = r == 0 || r == 0x10004004 ? got : 0;
+        out->ext[0] = delivered ? buf : 0;
+        out->ext[1] = delivered || r == 0x10004004 ? got : 0;
         out->data = r == 0x10004004 ? member : 0;  // MACH_RCV_LARGE_IDENTITY
         g_lock.lock();
         k.active = more || k.activations != seen;
@@ -1678,16 +1710,14 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       // The request's debounce (queue state address, mask, value) checked again now: a
       // queue that went idle meanwhile must not get a thread (libdispatch asserts on it;
       // it pokes again when it enqueues).
-      if ((k.kev.fflags & NOTE_WL_THREAD_REQUEST) && k.kev.ext[1] && wl_stale(k.kev)) {
-        active_list_remove(i);
-        ILOG(kTrap, "  wl thread request %#llx stale at delivery: parked", (unsigned long long)k.kev.ident);
-        return false;
-      }
       if ((k.kev.fflags & NOTE_WL_THREAD_REQUEST) && k.kev.ext[1]) {
-        // Drain-locked by a thread (a sync owner): no servicer meanwhile, as in XNU. The
-        // request stays pending and is looked at again on the workloop's next change.
         uint64_t cur;
-        memcpy(&cur, reinterpret_cast<void*>(k.kev.ext[1]), 8);
+        if (!guest_read(&cur, k.kev.ext[1], 8) || wl_stale(k.kev, cur)) {
+          active_list_remove(i);
+          ILOG(kTrap, "  wl thread request %#llx stale or unreadable: parked", (unsigned long long)k.kev.ident);
+          return false;
+        }
+        // Use the same state word for debounce and drain ownership.
         uint32_t lock_owner = static_cast<uint32_t>(cur) & ~3u;
         // A preceding Mach receive can drop g_lock and let another workloop
         // collect. Only this queue's servicer can already own its drain lock.
@@ -1892,45 +1922,39 @@ int workq_kq() {
 }
 
 // Converts between the user forms and Kev.
-Kev load(uint64_t addr, int which) {
-  Kev k{};
-  const uint8_t* p = reinterpret_cast<const uint8_t*>(addr);
-  if (which == 374) {
-    memcpy(&k, p, 72);
-  } else if (which == 369) {  // kevent64_s: ident, filter, flags, fflags, data, udata, ext[2]
-    memcpy(&k.ident, p, 8);
-    memcpy(&k.filter, p + 8, 2);
-    memcpy(&k.flags, p + 10, 2);
-    memcpy(&k.fflags, p + 12, 4);
-    memcpy(&k.data, p + 16, 8);
-    memcpy(&k.udata, p + 24, 8);
-    memcpy(&k.ext[0], p + 32, 16);
-  } else {  // struct kevent: ident, filter, flags, fflags, data, udata (32 bytes)
-    memcpy(&k.ident, p, 8);
-    memcpy(&k.filter, p + 8, 2);
-    memcpy(&k.flags, p + 10, 2);
-    memcpy(&k.fflags, p + 12, 4);
-    memcpy(&k.data, p + 16, 8);
-    memcpy(&k.udata, p + 24, 8);
-  }
-  return k;
-}
-
 uint32_t stride(int which) { return which == 374 ? 72 : which == 369 ? 48 : 32; }
 
-void store(uint64_t addr, int which, const Kev& k) {
-  uint8_t* p = reinterpret_cast<uint8_t*>(addr);
-  if (which == 374) {
-    memcpy(p, &k, 72);
-  } else {
-    memcpy(p, &k.ident, 8);
-    memcpy(p + 8, &k.filter, 2);
-    memcpy(p + 10, &k.flags, 2);
-    memcpy(p + 12, &k.fflags, 4);
-    memcpy(p + 16, &k.data, 8);
-    memcpy(p + 24, &k.udata, 8);
-    if (which == 369) memcpy(p + 32, &k.ext[0], 16);
-  }
+bool load_event(uint64_t base, int index, int which, Kev& k) {
+  const uint64_t offset = static_cast<uint64_t>(index) * stride(which);
+  if (base > UINT64_MAX - offset) return false;
+  if (which == 374) return guest_read(&k, base + offset, sizeof k);
+  uint8_t p[48];
+  if (!guest_read(p, base + offset, stride(which))) return false;
+  k = {};
+  // kevent and kevent64 share a 32-byte prefix.
+  memcpy(&k.ident, p, 8);
+  memcpy(&k.filter, p + 8, 2);
+  memcpy(&k.flags, p + 10, 2);
+  memcpy(&k.fflags, p + 12, 4);
+  memcpy(&k.data, p + 16, 8);
+  memcpy(&k.udata, p + 24, 8);
+  if (which == 369) memcpy(&k.ext[0], p + 32, 16);
+  return true;
+}
+
+bool store_event(uint64_t base, int index, int which, const Kev& k) {
+  const uint64_t offset = static_cast<uint64_t>(index) * stride(which);
+  if (base > UINT64_MAX - offset) return false;
+  if (which == 374) return guest_write(base + offset, &k, sizeof k);
+  uint8_t p[48];
+  memcpy(p, &k.ident, 8);
+  memcpy(p + 8, &k.filter, 2);
+  memcpy(p + 10, &k.flags, 2);
+  memcpy(p + 12, &k.fflags, 4);
+  memcpy(p + 16, &k.data, 8);
+  memcpy(p + 24, &k.udata, 8);
+  if (which == 369) memcpy(p + 32, &k.ext[0], 16);
+  return guest_write(base + offset, p, stride(which));
 }
 
 // A workloop is a dynamic kqueue: it exists while something refers to it (a knote, the
@@ -2003,17 +2027,18 @@ int find_workloop(uint64_t id, bool create) {
 
 
 // EVFILT_WORKLOOP changes. Called with g_lock held; SYNC_WAIT drops it while waiting.
-int apply_workloop(int kq, const Kev& c) {
+int apply_workloop(int kq, const Kev& c, uint64_t& observed) {
   Kq& q = g_kqs[kq];
+  uint64_t cur = 0;
+  if (c.ext[1] && !guest_read(&cur, c.ext[1], 8)) return d::EFAULT_;
+  observed = cur;
   if (log_on(Log::kTrap)) {
-    uint64_t cur = 0;
-    if (c.ext[1]) memcpy(&cur, reinterpret_cast<void*>(c.ext[1]), 8);
     logf("  wl %#llx change ident %#llx flags %#x fflags %#x qos %#x ext %#llx/%#llx/%#llx/%#llx cur %#llx",
          (unsigned long long)q.wl_id, (unsigned long long)c.ident, c.flags, c.fflags, c.qos,
          (unsigned long long)c.ext[0], (unsigned long long)c.ext[1], (unsigned long long)c.ext[2],
          (unsigned long long)c.ext[3], (unsigned long long)cur);
   }
-  bool stale = wl_stale(c);
+  bool stale = wl_stale(c, cur);
   record(stale ? 'S' : 'W', kq, c, static_cast<int>(q.owner));
   if (c.fflags & NOTE_WL_DISCOVER_INTERMEDIATE) {
     // iOS 17+/27+ libdispatch emits fflags=0x388 (NOTE_WL_SYNC_WAKE | NOTE_WL_DISCOVER_OWNER |
@@ -2025,8 +2050,6 @@ int apply_workloop(int kq, const Kev& c) {
     return 0;
   }
   if (!stale && (c.fflags & NOTE_WL_DISCOVER_OWNER) && c.ext[1]) {
-    uint64_t cur;
-    memcpy(&cur, reinterpret_cast<void*>(c.ext[1]), 8);
     uint32_t name = static_cast<uint32_t>(cur) & ~3u;
     if (name) {
       uint32_t owner = name | 3u;  // the low two bits are libdispatch's flags
@@ -2051,8 +2074,6 @@ int apply_workloop(int kq, const Kev& c) {
   if (stale) {
     // XNU: with NOTE_WL_IGNORE_ESTALE a stale change is dropped silently (no activation).
     if (c.fflags & NOTE_WL_IGNORE_ESTALE) return 0;
-    uint64_t cur;
-    memcpy(&cur, reinterpret_cast<void*>(c.ext[1]), 8);
     ILOG(kMissing, "workloop %#llx stale: ident %#llx fflags %#x have %#llx want %#llx mask %#llx",
          (unsigned long long)q.wl_id, (unsigned long long)c.ident, c.fflags, (unsigned long long)cur,
          (unsigned long long)c.ext[3], (unsigned long long)c.ext[2]);
@@ -2133,6 +2154,7 @@ int apply_workloop(int kq, const Kev& c) {
         g_lock.lock();
       }
       --g_wl_waiters[i];
+      if (i + 1 == g_knote_end) trim_knote_tail();
     }
     if (mine()) g_knotes[i].wl_woken = false;
     return 0;
@@ -2147,6 +2169,10 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
                      uint32_t thread) {
   KevHold h;
   int kq = find_workloop(id, true);
+  if (kq < 0) {
+    *data_left = data_size;
+    return 0;
+  }
   // One servicer at a time: another thread finds nothing to do. Its request is spent
   // (the servicer rescans for work when it finishes), or later activations would see
   // a request outstanding forever and never ask for a thread. Its changes still apply:
@@ -2157,12 +2183,14 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   Kev errs[16];
   int nerr = 0;
   for (int i = 0; i < nchanges; ++i) {
-    Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
-    int err = ch.filter == EVFILT_WORKLOOP ? apply_workloop(kq, ch) : apply(kq, ch);
+    Kev ch;
+    if (!load_event(changes, i, 374, ch)) break;
+    uint64_t observed = 0;
+    int err = ch.filter == EVFILT_WORKLOOP ? apply_workloop(kq, ch, observed) : apply(kq, ch);
     if (err && nerr < 16) {
       ch.flags |= EV_ERROR;
       ch.data = err;
-      if (ch.filter == EVFILT_WORKLOOP && ch.ext[1]) memcpy(&ch.ext[3], reinterpret_cast<void*>(ch.ext[1]), 8);
+      if (ch.filter == EVFILT_WORKLOOP && ch.ext[1]) ch.ext[3] = observed;
       errs[nerr++] = ch;
     }
   }
@@ -2170,17 +2198,20 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   // A thread request fires once per poke (EV_ADD|EV_ENABLE); one still registered at
   // return does not ask for another round by itself.
   (void)returning;
-  uint64_t top = data_buf + data_size;
+  uint64_t top = data_size <= UINT64_MAX - data_buf ? data_buf + data_size : data_buf;
   Kev evs[16];
   for (int i = 0; i < nerr; ++i) evs[i] = errs[i];
+  auto publish = [&](int count) {
+    // kqueue_id_t immediately precedes the worker's event array.
+    return list >= 8 && guest_write(list - 8, &id, sizeof id) &&
+           guest_write(list, evs, static_cast<size_t>(count) * sizeof(Kev));
+  };
   // Applying a change can drop g_lock (e.g. EV_ENABLE checks a Mach port).
   // Check the current servicer now, not the one observed before the changes.
   if (q.servicing && q.servicer != thread) {
     // Only the failed changes go back; the servicer picks up what the changes enabled.
-    memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(nerr) * 72);
-    memcpy(reinterpret_cast<void*>(list - 8), &id, 8);
     *data_left = data_size;
-    return nerr;
+    return publish(nerr) ? nerr : 0;
   }
   // The servicer is known before collecting: producing an event may drop g_lock, and a
   // second thread must not start serving the queue meanwhile.
@@ -2190,6 +2221,14 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   // servicer then); other events still go to this thread.
   const bool skip_wl = q.owner && q.owner != thread;
   int n = nerr + collect(kq, evs + nerr, 16 - nerr, &top, data_buf, true, -1, skip_wl);
+  if (!publish(n)) {
+    // No upcall means no subsequent worker return to clear the binding.
+    q.servicing = false;
+    q.servicer = 0;
+    if (q.active_head) arm_wl_watchdog();
+    *data_left = data_size;
+    return 0;
+  }
   q.servicing = n > 0;
   q.servicer = n > 0 ? thread : 0;
   if (q.servicing) arm_wl_watchdog();
@@ -2198,8 +2237,6 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
     q.requested = true;
     threads::workloop_request(q.wl_id, q.wl_qos);
   }
-  memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(n) * 72);
-  memcpy(reinterpret_cast<void*>(list - 8), &id, 8);  // kqueue_id_t before the list
   *data_left = top - data_buf;
   if (n) ILOG(kTrap, "  wl %#llx served by port %#x", (unsigned long long)id, thread);
   {
@@ -2222,8 +2259,13 @@ void workloop_rebind_thread(uint64_t id, uint32_t old_thread, uint32_t new_threa
   int kq = find_workloop(id, false);
   if (kq < 0) return;
   Kq& q = g_kqs[kq];
-  if (q.servicing && q.servicer == old_thread) q.servicer = new_thread;
+  if (q.servicing && q.servicer == old_thread) {
+    q.servicer = new_thread;
+    q.servicing = new_thread != 0;
+  }
   if (q.owner == old_thread) q.owner = new_thread;
+  if (!new_thread && q.active_head && !q.servicing && !q.owner && !q.requested)
+    arm_wl_watchdog();
 }
 
 void socket_waiting(int fd) {
@@ -2478,6 +2520,7 @@ static void reset_queues(bool exec) {
   for (auto& word : g_queue_bits) word.store(0, std::memory_order_release);
   g_replacing.clear();
   g_workq_kq = -1;
+  g_worker_retry.store(nullptr, std::memory_order_release);
   g_wl_watch_armed = false;
 }
 
@@ -2489,7 +2532,7 @@ void reset_after_fork() {
   reset_queues(false);
   if (g_epoll >= 0) close(g_epoll);
   g_epoll = -1;
-  g_threads_started = false;
+  g_helpers_started = 0;
 }
 
 void reset_after_exec() {
@@ -2502,6 +2545,10 @@ void reset_after_exec() {
 
 void wake_timers() { kick_timers(); }
 
+void retry_worker_later(void (*retry)()) {
+  if (!g_worker_retry.exchange(retry, std::memory_order_acq_rel)) kick_timers();
+}
+
 void watch_processes() {
   const int32_t pid = proc::self_pid();
   if (pid > 1 && g_proc_watch_pid.exchange(pid, std::memory_order_release) != pid)
@@ -2510,7 +2557,7 @@ void watch_processes() {
 
 bool watch_network(int fd) {
   KevHold h;
-  start_threads();
+  if (start_threads()) return false;
   kick_timers();
   if (fd < 0) return true;  // periodic checks only
   epoll_event ev{};
@@ -2529,7 +2576,7 @@ bool is_kqueue(int fd) {
 
 trap::Sys kqueue_create() {
   KevHold h;
-  start_threads();
+  if (int e = start_threads()) return trap::Sys::fail(d::err(e));
   for (int pass = 0; pass < 2; ++pass) {
     if (pass == 1 && reclaim_closed_kqs() == 0) break;
     for (int i = 0; i < kMaxKqs; ++i) {
@@ -2574,7 +2621,7 @@ trap::Sys workloop_ctl(const uint64_t* a) {
   // struct kqueue_workloop_params { int version, flags; uint64_t id; int pri, pol, cpu_percent, refill_ms; }
   if (a[3] < 16 || !a[2]) return trap::Sys::fail(d::EINVAL_);
   uint64_t id;
-  memcpy(&id, reinterpret_cast<void*>(a[2] + 8), 8);
+  if (a[2] > UINT64_MAX - 8 || !guest_read(&id, a[2] + 8, 8)) return trap::Sys::fail(d::EFAULT_);
   KevHold h;
   switch (a[0]) {
     case 1:
@@ -2596,16 +2643,19 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
   uint32_t flags = which == 369 ? static_cast<uint32_t>(a[5]) : which == 374 ? static_cast<uint32_t>(a[7]) : 0;
   uint64_t timeout_ptr = which == 363 ? a[5] : which == 369 ? a[6] : 0;
   int nchanges = static_cast<int>(a[2]), nevents = static_cast<int>(a[4]);
-  if (which == 375) flags = static_cast<uint32_t>(a[7]);
+  if (nchanges < 0 || nevents < 0) return trap::Sys::fail(d::EINVAL_);
   if (which == 375) {
     // kevent_id(id, changelist, nchanges, eventlist, nevents, data_out, data_available, flags)
     int out = 0;
     KevHold h;
+    if (int e = start_threads()) return trap::Sys::fail(d::err(e));
     int wkq = find_workloop(a[0], true);
     if (wkq < 0) return trap::Sys::fail(d::ENOMEM_);
     for (int i = 0; i < nchanges; ++i) {
-      Kev ch = load(a[1] + static_cast<uint64_t>(i) * 72, 374);
-      int err = ch.filter == EVFILT_WORKLOOP ? apply_workloop(wkq, ch) : apply(wkq, ch);
+      Kev ch;
+      if (!load_event(a[1], i, 374, ch)) return trap::Sys::fail(d::EFAULT_);
+      uint64_t observed = 0;
+      int err = ch.filter == EVFILT_WORKLOOP ? apply_workloop(wkq, ch, observed) : apply(wkq, ch);
       if (err) {
         // As kevent: an error goes into the event list when there is room.
         if (out < nevents) {
@@ -2613,8 +2663,8 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
           e.flags |= EV_ERROR;
           e.data = err;
           if (ch.filter == EVFILT_WORKLOOP && ch.ext[1])
-            memcpy(&e.ext[3], reinterpret_cast<void*>(ch.ext[1]), 8);  // the value seen
-          store(a[3] + static_cast<uint64_t>(out) * 72, 374, e);
+            e.ext[3] = observed;
+          if (!store_event(a[3], out, 374, e)) return trap::Sys::fail(d::EFAULT_);
           ++out;
         } else {
           return trap::Sys::fail(err);
@@ -2631,7 +2681,7 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
   bool done_now = false;
   {
     KevHold h;
-    start_threads();
+    if (int e = start_threads()) return trap::Sys::fail(d::err(e));
     if (flags & (KEVENT_FLAG_WORKQ | KEVENT_FLAG_WORKQ_MANAGER)) kq = workq_kq();
     else kq = kq_from_fd(static_cast<int>(a[0]));
     if (kq < 0) return trap::Sys::fail(d::EBADF_);
@@ -2642,13 +2692,20 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
         closed = true;
         break;
       }
-      Kev ch = load(a[1] + static_cast<uint64_t>(i) * stride(which), which);
+      Kev ch;
+      if (!load_event(a[1], i, which, ch)) {
+        change_error = d::EFAULT_;
+        break;
+      }
       int err = apply(kq, ch);
       if ((err || (ch.flags & EV_RECEIPT)) && out < nevents) {
         Kev e = ch;
         e.flags |= EV_ERROR;
         e.data = err;
-        store(a[3] + static_cast<uint64_t>(out) * stride(which), which, e);
+        if (!store_event(a[3], out, which, e)) {
+          change_error = d::EFAULT_;
+          break;
+        }
         ++out;
       } else if (err) {
         // Without room for EV_ERROR, a failed registration (including a
@@ -2661,7 +2718,7 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
       }
     }
     if (!is_workq && g_kqs[kq].fd == -2) closed = true;
-    done_now = closed || out || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) || is_workq;
+    done_now = change_error || closed || out || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) || is_workq;
     if (done_now) {
       --g_kqs[kq].active_refs;
       try_reclaim_closed_kq(kq);
@@ -2673,12 +2730,21 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
     return trap::Sys::ok(static_cast<uint64_t>(out));
   }
 
-  // Wait for events.
+  // A queue reference is held until collect finishes, even on input faults.
+  auto fail_before_wait = [&](int err) {
+    KevHold h;
+    --g_kqs[kq].active_refs;
+    try_reclaim_closed_kq(kq);
+    return trap::Sys::fail(err);
+  };
   int64_t timeout_ns = -1;
   if (flags & KEVENT_FLAG_IMMEDIATE) timeout_ns = 0;
   if (timeout_ptr) {
     int64_t ts[2];
-    memcpy(ts, reinterpret_cast<void*>(timeout_ptr), 16);
+    if (!guest_read(ts, timeout_ptr, sizeof ts)) return fail_before_wait(d::EFAULT_);
+    if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000 ||
+        ts[0] > (INT64_MAX - ts[1]) / 1000000000)
+      return fail_before_wait(d::EINVAL_);
     timeout_ns = ts[0] * 1000000000 + ts[1];
   }
   struct timespec deadline;
@@ -2691,9 +2757,9 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
   uint64_t data_top = 0, data_bottom = 0;
   if (which == 374 && a[5] && a[6]) {
     uint64_t avail;
-    memcpy(&avail, reinterpret_cast<void*>(a[6]), 8);
+    if (!guest_read(&avail, a[6], 8)) return fail_before_wait(d::EFAULT_);
     data_bottom = a[5];
-    data_top = a[5] + avail;
+    data_top = avail <= UINT64_MAX - data_bottom ? data_bottom + avail : data_bottom;
   }
   Kev evs[64];
   while (true) {
@@ -2729,10 +2795,11 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
     }
     if (is_closed) return trap::Sys::fail(d::EBADF_);
     if (n > 0) {
-      for (int i = 0; i < n; ++i) store(a[3] + static_cast<uint64_t>(i) * stride(which), which, evs[i]);
+      for (int i = 0; i < n; ++i)
+        if (!store_event(a[3], i, which, evs[i])) return trap::Sys::fail(d::EFAULT_);
       if (which == 374 && a[6]) {
         uint64_t left = data_top - data_bottom;
-        memcpy(reinterpret_cast<void*>(a[6]), &left, 8);
+        if (!guest_write(a[6], &left, 8)) return trap::Sys::fail(d::EFAULT_);
       }
       return trap::Sys::ok(static_cast<uint64_t>(n));
     }
@@ -2741,15 +2808,18 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
     if (timeout_ns > 0) {
       struct timespec now;
       clock_gettime(CLOCK_MONOTONIC, &now);
-      int64_t left = (deadline.tv_sec - now.tv_sec) * 1000000000ll + (deadline.tv_nsec - now.tv_nsec);
-      if (left <= 0) {
+      rel = {deadline.tv_sec - now.tv_sec, deadline.tv_nsec - now.tv_nsec};
+      if (rel.tv_nsec < 0) {
+        --rel.tv_sec;
+        rel.tv_nsec += 1000000000;
+      }
+      if (rel.tv_sec < 0 || (!rel.tv_sec && !rel.tv_nsec)) {
         g_kqs[kq].waiters.fetch_sub(1, std::memory_order_release);
         KevHold h;
         --g_kqs[kq].active_refs;
         try_reclaim_closed_kq(kq);
         return trap::Sys::ok(0);
       }
-      rel = {static_cast<time_t>(left / 1000000000), static_cast<long>(left % 1000000000)};
       tp = &rel;
     }
     {
@@ -2787,16 +2857,25 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
                   uint64_t data_size, uint64_t* data_left, bool manager, bool* pending) {
   KevHold h;
   int kq = workq_kq();
+  if (kq < 0) {
+    *data_left = data_size;
+    if (pending) *pending = false;
+    return 0;
+  }
   for (int i = 0; i < nchanges; ++i) {
-    Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
+    Kev ch;
+    if (!load_event(changes, i, 374, ch)) break;
     int err = apply(kq, ch);
     if (err) ILOG(kMissing, "workq kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
   }
-  uint64_t top = data_buf + data_size;
+  uint64_t top = data_size <= UINT64_MAX - data_buf ? data_buf + data_size : data_buf;
   Kev evs[16];
   int n = collect(kq, evs, 16, &top, data_buf, true, manager ? 1 : 0);
   if (pending) *pending = workq_pending_locked(manager);
-  memcpy(reinterpret_cast<void*>(list), evs, static_cast<size_t>(n) * 72);
+  if (!guest_write(list, evs, static_cast<size_t>(n) * sizeof(Kev))) {
+    *data_left = data_size;
+    return 0;
+  }
   for (int i = 0; i < n; ++i)
     ILOG(kTrap, "  kev deliver ident %#llx filter %d flags %#x fflags %#x data %lld",
          (unsigned long long)evs[i].ident, evs[i].filter, evs[i].flags, evs[i].fflags, (long long)evs[i].data);
@@ -2806,9 +2885,12 @@ int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_b
 
 void workq_apply(uint64_t changes, int nchanges) {
   KevHold h;
+  if (int e = start_threads()) ILOG(kMissing, "workq helper startup failed: %d", e);
   int kq = workq_kq();
+  if (kq < 0) return;
   for (int i = 0; i < nchanges; ++i) {
-    Kev ch = load(changes + static_cast<uint64_t>(i) * 72, 374);
+    Kev ch;
+    if (!load_event(changes, i, 374, ch)) break;
     int err = apply(kq, ch);
     if (err) ILOG(kMissing, "workq kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
   }

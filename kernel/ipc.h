@@ -12,6 +12,12 @@
 
 namespace idroid::ipc {
 
+// Both the receiver and the kevent stack allocator need this exact size.
+inline uint32_t trailer_size(uint64_t options) {
+  static const uint32_t kSizes[8] = {8, 12, 20, 52, 60, 68, 68, 68};
+  return kSizes[(options >> 24) & 7];
+}
+
 // Fixed names of this task's kernel-object ports (as XNU hands them out at exec).
 inline constexpr uint32_t kTaskName = 0x103;
 inline constexpr uint32_t kHostName = 0x203;
@@ -108,6 +114,8 @@ uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t tim
 // A new kernel-object port (thread, semaphore, ...) with a send right in the task's
 // space; returns its name.
 uint32_t kobject_port(mig::Kobj kind, uint64_t data);
+// For creation paths that can retry. Zero means no port or name was available.
+uint32_t try_thread_port(uint64_t* key = nullptr);
 // Includes rights queued in messages, not just names in a task's space.
 bool audit_session_has_port(int32_t asid);
 // A send right to the one port of the registry entry `node` (kernel/iokit.cpp's index); returns
@@ -131,6 +139,8 @@ enum : uint32_t {
   MACH_SEND_INVALID_DATA = 0x10000002,
   MACH_SEND_INVALID_DEST = 0x10000003,
   MACH_SEND_TIMED_OUT = 0x10000004,
+  MACH_SEND_NO_BUFFER = 0x10000005,
+  MACH_SEND_INVALID_MEMORY = 0x1000000c,
   MACH_SEND_INTERRUPTED = 0x10000007,
   MACH_SEND_MSG_TOO_SMALL = 0x10000008,
   MACH_SEND_INVALID_RIGHT = 0x1000000a,
@@ -142,7 +152,9 @@ enum : uint32_t {
   MACH_RCV_TOO_LARGE = 0x10004004,
   MACH_RCV_INTERRUPTED = 0x10004005,
   MACH_RCV_PORT_CHANGED = 0x10004006,
+  MACH_RCV_INVALID_DATA = 0x10004008,
   MACH_RCV_PORT_DIED = 0x10004009,
+  MACH_RCV_BODY_VM_SPACE = 0x1000400c | 0x1000,  // MACH_RCV_BODY_ERROR | MACH_MSG_VM_SPACE
 };
 
 // Port rights (mach_port_type_t bits).
@@ -261,7 +273,7 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);
 // Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size,
                       uint32_t* out_size, uint32_t* out_member = nullptr,
-                      bool* out_more = nullptr);
+                      bool* out_more = nullptr, uint64_t* stack_top = nullptr);
 
 // kevent hooks: a knote is told when its port or set gets a message.
 using ReadyHook = void (*)(uint64_t cookie);

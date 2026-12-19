@@ -10,6 +10,7 @@
 //   - EVFILT_TIMER re-arm clearing active state
 //   - EVFILT_WORKLOOP foreign owner skip_wl, ownership release, park (qos=0), delete, watchdog
 //   - close(kq) with active knotes and reset_after_fork()
+#include "ipc_guest_read.h"
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -170,20 +171,21 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member) {
 }
 
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t cap,
-                      uint32_t* out_size, uint32_t* out_member, bool* out_more) {
+                      uint32_t* out_size, uint32_t* out_member, bool* out_more, uint64_t* stack_top) {
   std::lock_guard<std::mutex> g(g_ipc_mu);
   if (name >= kMaxMockPorts || g_ports[name].msgs <= 0) {
     if (out_more) *out_more = false;
     return MACH_RCV_TIMED_OUT;
   }
   if (out_member) *out_member = name;
-  if (!buf || cap < kMockMsgSize) {
+  const uint32_t need = kMockMsgSize + trailer_size(options);
+  if (!buf || cap < need || (stack_top && (*stack_top < need || ((*stack_top - need) & ~7ull) < buf))) {
     if (options & kMachRcvLarge) {
       // Match kernel/ipc.cpp under MACH_RCV_LARGE: keep message queued and report size.
-      if (buf && cap >= 8) std::memcpy(reinterpret_cast<uint8_t*>(buf) + 4, &kMockMsgSize, 4);
+      if (buf && cap >= 8) std::memcpy(reinterpret_cast<uint8_t*>(buf) + 4, &need, 4);
       if (buf && (options & kMachRcvLargeIdentity) && cap >= 16)
         std::memcpy(reinterpret_cast<uint8_t*>(buf) + 12, &name, 4);
-      if (out_size) *out_size = kMockMsgSize;
+      if (out_size) *out_size = need;
       if (out_more) *out_more = true;
       return MACH_RCV_TOO_LARGE;
     }
@@ -194,7 +196,8 @@ uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t ca
   --g_ports[name].msgs;
   if (out_size) *out_size = kMockMsgSize;
   if (out_more) *out_more = g_ports[name].msgs > 0;
-  std::memset(reinterpret_cast<void*>(buf), 0, kMockMsgSize);
+  if (stack_top) buf = *stack_top = (*stack_top - need) & ~7ull;
+  std::memset(reinterpret_cast<void*>(buf), 0, need);
   return MACH_MSG_SUCCESS;
 }
 }  // namespace ipc
@@ -503,10 +506,25 @@ void test_flags_and_mutations() {
   int kq = kq_slot_of(kq_fd);
   Event64 ev{};
 
+  check(kevent64_call(kq_fd, reinterpret_cast<Event64*>(1), 1, &ev, 1, 0) == -d::EFAULT_,
+        "unreadable change does not enter the wait");
+  {
+    trap::Ctx ctx{};
+    uint64_t args[8] = {static_cast<uint64_t>(kq_fd), 0, 0, reinterpret_cast<uint64_t>(&ev), 1, 0, 1, 0};
+    check(kevent(ctx, 369, args).err == d::EFAULT_, "bad timeout pointer");
+    int64_t ts[2] = {INT64_MAX, 0};
+    args[6] = reinterpret_cast<uint64_t>(ts);
+    check(kevent(ctx, 369, args).err == d::EINVAL_, "unrepresentable timeout");
+    KevHold hold;
+    check(!g_kqs[kq].active_refs && !g_kqs[kq].waiters.load(), "no wait or queue pins after faults");
+  }
+
   // Level-triggered EVFILT_USER stays active across collects until disabled/deleted.
   Event64 lvl{1, EVFILT_USER, EV_ADD, NOTE_TRIGGER, 0, 0x11, {}};
   check(kevent64_call(kq_fd, &lvl, 1, &ev, 1, 0) == 1 && ev.ident == 1, "level: 1st collect");
   check_active_invariants(kq, 1, "level: stays active after 1st collect");
+  check(kevent64_call(kq_fd, nullptr, 0, reinterpret_cast<Event64*>(1), 1, 0) == -d::EFAULT_,
+        "invalid result buffer reports EFAULT");
   check(kevent64_call(kq_fd, nullptr, 0, &ev, 1, 0) == 1 && ev.ident == 1, "level: 2nd collect");
   check_active_invariants(kq, 1, "level: stays active after 2nd collect");
   Event64 dis{1, EVFILT_USER, EV_DISABLE, 0, 0, 0, {}};
@@ -717,11 +735,11 @@ void test_flags_and_mutations() {
                    {reinterpret_cast<uint64_t>(tiny_buf), sizeof(tiny_buf)}};
   check(kevent64_call(kq_fd, &mp_large, 1, &ev, 1, 0) == 1 && ev.ident == 82 &&
             ev.fflags == ipc::MACH_RCV_TOO_LARGE && ev.ext[0] == 0 &&
-            ev.ext[1] == ipc::kMockMsgSize && ev.data == 82,
+            ev.ext[1] == ipc::kMockMsgSize + 8 && ev.data == 82,
         "mp-large: undersized returns MACH_RCV_TOO_LARGE");
   uint32_t reported_need = 0;
   std::memcpy(&reported_need, tiny_buf + 4, 4);
-  check(reported_need == ipc::kMockMsgSize, "mp-large: wrote needed size to header");
+  check(reported_need == ipc::kMockMsgSize + 8, "mp-large: wrote needed size to header");
   check_active_invariants(kq, 1, "mp-large: stays active while message preserved");
   mp_large.ext[0] = reinterpret_cast<uint64_t>(rcv_buf);
   mp_large.ext[1] = sizeof(rcv_buf);
@@ -880,6 +898,9 @@ void test_workq_and_workloop() {
   wl_setup[0].flags = EV_ADD | EV_ENABLE;
   wl_setup[0].qos = 0x400;
   wl_setup[0].fflags = NOTE_WL_THREAD_REQUEST | NOTE_WL_DISCOVER_OWNER;
+  wl_setup[0].ext[1] = 1;
+  uint64_t bad_owner[8] = {kWlId, reinterpret_cast<uint64_t>(wl_setup), 1, 0, 0, 0, 0, 0};
+  check(kevent(ctx, 375, bad_owner).err == d::EFAULT_, "wl: invalid owner address");
   wl_setup[0].ext[1] = reinterpret_cast<uint64_t>(&owner_word);
 
   wl_setup[1].ident = 8999;
@@ -937,6 +958,13 @@ void test_workq_and_workloop() {
   uint64_t a_req[8] = {kWlId, reinterpret_cast<uint64_t>(&wl_req), 1, 0, 0, 0, 0, 0};
   check(kevent(ctx, 375, a_req).err == 0, "wl: re-activate");
   check_active_invariants(wkq, 1, "wl: active before park");
+  check(workloop_collect(kWlId, 0, 0, 16, 0, 0, &left, false, kSelf) == 0,
+        "wl: inaccessible upcall buffer suppresses delivery");
+  {
+    KevHold hold;
+    check(!g_kqs[wkq].servicing && !g_kqs[wkq].servicer, "wl: fault releases servicer");
+  }
+  check(kevent(ctx, 375, a_req).err == 0, "wl: re-activate after upcall fault");
   wl_req.qos = 0;
   check(kevent(ctx, 375, a_req).err == 0, "wl: park with qos=0");
   check_active_invariants(wkq, 0, "wl: removed from active on park");

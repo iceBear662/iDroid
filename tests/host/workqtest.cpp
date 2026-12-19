@@ -28,6 +28,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <initializer_list>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1269,6 +1270,68 @@ std::atomic<int> g_stress_done{0};
   for (;;) asm volatile("wfe");
 }
 
+// Force the high-half change and wake after enrollment but before the
+// host futex call. Run in a fork so these BlockingGuard hooks are isolated.
+bool test_wide_ulock_handoff() {
+  using namespace idroid;
+  static uint64_t addr;
+  static int wake_error;
+  if (vm::map_anon(&addr, vm::kPage, 0, 1, 3)) return false;
+  trap::Ctx ctx{};
+  static uint64_t wake_type;
+  for (uint64_t type : {5ull, 6ull}) {
+    wake_type = type;
+    *reinterpret_cast<uint64_t*>(addr) = 7;
+    threads::g_blocking_enter = [](bool*) {
+      *reinterpret_cast<uint64_t*>(addr) |= 1ull << 32;
+      trap::Ctx wake_ctx{};
+      uint64_t wake[8] = {wake_type, addr};
+      wake_error = trap::bsd(wake_ctx, gen::B_ulock_wake, wake).err;
+    };
+    threads::t_constrained_worker = true;
+    uint64_t wait[8] = {type, addr, 7, 500000000};
+    auto result = trap::bsd(ctx, gen::B_ulock_wait2, wait);
+    threads::t_constrained_worker = false;
+    if (result.err || (type == 5 && wake_error)) return false;
+  }
+  return true;
+}
+
+// An unresponsive sibling must not cause partial teardown. After rollback
+// the parked sibling runs again and both can acknowledge another exec.
+bool test_exec_rendezvous() {
+  using namespace idroid;
+  install_signal_handlers();
+  thread_prepare();
+  static std::atomic<int> ready{0};
+  static std::atomic<bool> release{false};
+  static std::atomic<unsigned> progress{0};
+  pthread_t siblings[2];
+  for (int i = 0; i < 2; ++i) {
+    if (create_host_thread(&siblings[i], nullptr, [](void* slow) -> void* {
+          thread_prepare();
+          ++ready;
+          while (slow && !release.load()) usleep(1000);
+          for (;;) {
+            exec_checkpoint();
+            ++progress;
+            usleep(1000);
+          }
+        }, i ? &siblings[i] : nullptr)) return false;
+  }
+  for (int i = 0; i < 2000 && ready.load() != 2; ++i) usleep(1000);
+  if (ready.load() != 2 || threads::kill_others()) return false;
+  const auto before = progress.load();
+  for (int i = 0; i < 1000 && progress.load() == before; ++i) usleep(1000);
+  if (progress.load() == before) return false;
+  release.store(true);
+  if (!threads::kill_others()) return false;
+  for (auto& sibling : siblings)
+    if (pthread_join(sibling, nullptr)) return false;
+  threads::reset_after_exec();
+  return !threads::worker_count();
+}
+
 bool test_failed_worker_create_cleanup() {
   using namespace idroid;
   threads::g_max_active_constrained_override = 4;
@@ -1387,9 +1450,13 @@ int main() {
   if (!run_in_fork(test_blocking_open_exlock_admission)) return 1;
   if (!run_in_fork(test_blocking_connectx_admission)) return 1;
   if (!run_in_fork(test_nonblocking_socket_preserves_cap)) return 1;
+  if (!run_in_fork(test_exec_rendezvous)) return 1;
+  if (!run_in_fork(test_wide_ulock_handoff)) return 1;
   if (!run_in_fork(test_failed_worker_create_cleanup)) return 1;
   if (!run_in_fork(test_constrained_wake_burst_stress)) return 1;
   threads::g_reg = {0, reinterpret_cast<uint64_t>(manager), 16384, 0, 16, 8};
+  // No second activation: the first manager reservation must be retried.
+  threads::g_fail_worker_create_count = 2;
   if (!delivered(1)) return 1;
   auto child = proc::fork();
   if (child.err) return 1;

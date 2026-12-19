@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Keep the real event lock from collect through the next registration. This
 // needs the private operations, not a test hook in the production kernel.
+#include "ipc_guest_read.h"
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -48,7 +49,7 @@ void set_ready_hook(uint32_t, ReadyHook ready, uint64_t cookie) {
   ready(cookie);
 }
 void clear_ready_hook(uint32_t, uint64_t) {}
-uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) {
+uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*, uint64_t*) {
   std::abort();
 }
 

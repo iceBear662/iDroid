@@ -1313,10 +1313,32 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   snprintf(apple[napple++], 160, "malloc_entropy=0x%llx,0x%llx", (unsigned long long)rnd[2],
            (unsigned long long)rnd[3]);
 
+  // Input strings are private host copies. Account for the entire stack
+  // layout before writing either block. Do not put an argv-sized array on
+  // the 256 KiB host signal stack.
+  if (argc < 0) return 0;
+  const uint64_t fixed = 6 + napple;  // mh, argc, three terminators, executable_path
+  if (uint64_t(argc) + fixed > kSize / 8) return 0;
+  uint64_t words = uint64_t(argc) + fixed;
   int nenv = 0;
-  while (envp && envp[nenv]) ++nenv;
+  while (envp && envp[nenv]) {
+    if (++words > kSize / 8) return 0;
+    ++nenv;
+  }
+  const uint64_t block = (words * 8 + 15) & ~15ull;
+  uint64_t remaining = kSize - block;
+  auto account = [&](const char* s) {
+    if (!s || !remaining) return false;
+    const size_t n = strnlen(s, remaining);
+    if (n == remaining) return false;
+    remaining -= n + 1;
+    return true;
+  };
+  for (int i = 0; i < argc; ++i) if (!account(argv[i])) return 0;
+  for (int i = 0; i < nenv; ++i) if (!account(envp[i])) return 0;
+  if (!account(exec_apple)) return 0;
+  for (int i = 0; i < napple; ++i) if (!account(apple[i])) return 0;
 
-  // Strings at the top, then the pointer block below them.
   uint64_t sp = kTop;
   auto push_str = [&](const char* s) {
     size_t n = strlen(s) + 1;
@@ -1324,7 +1346,8 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
     memcpy(reinterpret_cast<void*>(sp), s, n);
     return sp;
   };
-  uint64_t* ptrs = static_cast<uint64_t*>(alloca(sizeof(uint64_t) * (argc + nenv + napple + 8)));
+  const uint64_t start = lo + (remaining & ~15ull);
+  auto* ptrs = reinterpret_cast<uint64_t*>(start);
   int np = 0;
   ptrs[np++] = exe.mh;
   ptrs[np++] = static_cast<uint64_t>(argc);
@@ -1335,11 +1358,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   ptrs[np++] = push_str(exec_apple);
   for (int i = 0; i < napple; ++i) ptrs[np++] = push_str(apple[i]);
   ptrs[np++] = 0;
-  sp &= ~15ull;
-  sp -= np * 8;
-  sp &= ~15ull;
-  memcpy(reinterpret_cast<void*>(sp), ptrs, np * 8);
-  return sp;
+  return start;
 }
 
 }  // namespace idroid::loader

@@ -795,11 +795,19 @@ struct ReclaimGuard {
 bool all_used(uint64_t addr, uint64_t len) {
   if (!range_in_guest(addr, len) || !len) return false;
   Guard g;
-  uint64_t p = (addr - kGuestLo) / kPage, n = round_up(len) / kPage;
-  for (uint64_t i = p; i < p + n; ++i) {
-    if (!(g_bits[i >> 6] & (1ull << (i & 63)))) return false;
-  }
-  return true;
+  // Include the last page even for an unaligned ring. Check full words
+  // at a time while holding the allocator lock.
+  const uint64_t first = (addr - kGuestLo) / kPage;
+  const uint64_t last = (addr - kGuestLo + len - 1) / kPage;
+  const uint64_t head = ~0ull << (first & 63);
+  const uint64_t tail = ~0ull >> (63 - (last & 63));
+  uint64_t w = first >> 6;
+  const uint64_t end = last >> 6;
+  if (w == end) return (~g_bits[w] & head & tail) == 0;
+  if (~g_bits[w] & head) return false;
+  while (++w < end)
+    if (g_bits[w] != ~0ull) return false;
+  return (~g_bits[end] & tail) == 0;
 }
 
 // Shared ring layout in iOS / macOS 27.2.1 libsystem_kernel (LP64):

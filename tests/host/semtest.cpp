@@ -64,6 +64,11 @@ int main() {
 
   // A waiter in another process sleeps until the post, and takes exactly one token.
   v->store(0);
+  check(sem::wait(v, [] { return true; }) == darwin::EINTR_ && !v->load(),
+        "interrupted zero wait leaves the semaphore empty");
+  sem::post(v);
+  check(sem::wait(v, [] { return true; }) == 0 && !v->load(),
+        "available token wins before blocking");
   int ready[2];
   if (pipe(ready) != 0) {
     perror("pipe");

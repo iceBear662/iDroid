@@ -108,7 +108,8 @@ class Reply {
     if (!complex && sp.ret == 0 && sp.method.written) {
       // The method already serialized its final result after this prefix.
       begin_simple(sp.ret);
-      size_ += sp.method.written;
+      if (size_ > cap_ || sp.method.written > cap_ - size_) overflow_ = true;
+      else size_ += sp.method.written;
       return finish();
     }
     if (!complex) return simple(sp.ret, sp.payload.data(), static_cast<uint32_t>(sp.payload.size()));
@@ -166,9 +167,14 @@ class Reply {
   void header(bool complex) {
     size_ = 24;
     complex_ = complex;
+    overflow_ = cap_ < size_;
   }
   void put(const void* p, uint32_t n) {
-    if (size_ + n <= cap_) memcpy(out_ + size_, p, n);
+    if (overflow_ || n > cap_ - size_) {
+      overflow_ = true;
+      return;
+    }
+    if (n) memcpy(out_ + size_, p, n);
     size_ += n;
   }
   void put_ndr() {
@@ -176,13 +182,19 @@ class Reply {
     put(kNdr, 8);
   }
   uint32_t finish() {
+    // A truncated complex message cannot be sent: even its descriptor
+    // count can describe data beyond the reply buffer.
+    if (overflow_) {
+      if (cap_ < 36) return 0;
+      begin_simple(6 /*KERN_RESOURCE_SHORTAGE*/);
+    }
     // Received header: remote = null, local = the reply port, id = request + 100.
     uint32_t bits = (MACH_MSG_TYPE_MOVE_SEND_ONCE << 8) | (complex_ ? MACH_MSGH_BITS_COMPLEX : 0);
     uint32_t h[6] = {bits, size_, 0, rq_.local, 0, rq_.id + 100};
     if (cap_ >= 24) memcpy(out_, h, 24);
     // Minimal trailer (format 0, size 8) after the message.
     uint32_t trailer[2] = {0, 8};
-    if (size_ + 8 <= cap_) memcpy(out_ + size_, trailer, 8);
+    if (cap_ - size_ >= 8) memcpy(out_ + size_, trailer, 8);
     return size_;
   }
   const Request& rq_;
@@ -190,6 +202,7 @@ class Reply {
   uint32_t cap_;
   uint32_t size_ = 0;
   bool complex_ = false;
+  bool overflow_ = false;
 };
 
 int ncpu() {

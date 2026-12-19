@@ -1461,12 +1461,16 @@ Sys do_fcntl(const uint64_t* a) {
     case 51:   // F_FULLFSYNC
     case 85:   // F_BARRIERFSYNC
     case 101: { // F_SPECULATIVE_READ
-      // Hints about a file's own reading and writing: accepted and not acted on, but of a
-      // file only. XNU answers EBADF for a descriptor that is not open and for one that is
-      // no file's (a pipe, a socket).
+      // Check the descriptor before handling either flushes or advisory hints.
       struct stat st;
       if (fstat(fd, &st) != 0) return Sys::fail(d::EBADF_);
       if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && anonymous_pipe(fd))) return Sys::fail(d::EBADF_);
+      // Linux fsync is the available persistence primitive for FULLFSYNC.
+      // A full flush also satisfies the weaker ordering of BARRIERFSYNC.
+      if ((cmd == 51 || cmd == 85) && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
+        threads::BlockingGuard bg;
+        return host(fsync(fd));
+      }
       // The two that name a range to read ahead are EINVAL of a directory, which has none.
       if ((cmd == 44 || cmd == 101) && S_ISDIR(st.st_mode)) return Sys::fail(d::EINVAL_);
       return Sys::ok();
@@ -2350,12 +2354,16 @@ Sys psynch_rw_unlock(const uint64_t* a) {
 // Waiters per unfair-lock address in this process. XNU returns how many waiters remain
 // after this one leaves: libplatform keeps the lock's "waiters" bit from it (its unlock
 // then wakes the next one), and pthread_dependency_wait_np accepts only 0.
-struct UlockWaiters {
+// One stack node per blocked syscall. Collisions lengthen a chain but
+// never silently drop a waiter when many distinct locks are contended.
+struct UlockWaiter {
   uint64_t addr;
-  int32_t n;
+  UlockWaiter* next = nullptr;
+  bool wide = false;
+  std::atomic<uint32_t> notified{0};
 };
-constexpr int kUlockSlots = 512;
-UlockWaiters g_ulock_waiters[kUlockSlots];
+constexpr unsigned kUlockBuckets = 512;
+UlockWaiter* g_ulock_waiters[kUlockBuckets];
 Lock g_ulock_waiters_lock;
 
 }  // namespace
@@ -2521,7 +2529,7 @@ void reset_sync_after_fork() {
   bsd_aio::reset();
   memobj::reset_lock_after_fork();
   vm::reset_reclaim_lock_after_fork();
-  for (auto& w : g_ulock_waiters) w = {0, 0};
+  for (auto& w : g_ulock_waiters) w = nullptr;
   new (&g_ulock_waiters_lock) Lock();
   for (auto& g : g_mutex_grants) {
     g.addr.store(0);
@@ -2571,28 +2579,28 @@ Sys psynch_mutexdrop(uint64_t m) {
   return Sys::ok(0);
 }
 
-void ulock_waiter_enter(uint64_t addr) {
-  Hold h(g_ulock_waiters_lock);
-  int free_slot = -1;
-  for (int i = 0; i < kUlockSlots; ++i) {
-    if (g_ulock_waiters[i].n > 0 && g_ulock_waiters[i].addr == addr) {
-      ++g_ulock_waiters[i].n;
-      return;
-    }
-    if (free_slot < 0 && g_ulock_waiters[i].n == 0) free_slot = i;
-  }
-  if (free_slot >= 0) g_ulock_waiters[free_slot] = {addr, 1};
+UlockWaiter*& ulock_bucket(uint64_t addr) {
+  return g_ulock_waiters[((addr >> 2) ^ (addr >> 12)) % kUlockBuckets];
 }
 
-// Leaves and returns the waiters that remain.
-int ulock_waiter_leave(uint64_t addr) {
+void ulock_waiter_enter_locked(UlockWaiter& waiter) {
+  auto& head = ulock_bucket(waiter.addr);
+  waiter.next = head;
+  head = &waiter;
+}
+
+int ulock_waiter_leave(UlockWaiter& waiter) {
   Hold h(g_ulock_waiters_lock);
   int left = 0;
-  for (auto& w : g_ulock_waiters)
-    if (w.n > 0 && w.addr == addr) {
-      left = --w.n;
-      break;
+  auto** link = &ulock_bucket(waiter.addr);
+  while (*link) {
+    if (*link == &waiter) {
+      *link = waiter.next;
+    } else {
+      if ((*link)->addr == waiter.addr && (*link)->wide == waiter.wide) ++left;
+      link = &(*link)->next;
     }
+  }
   return left;
 }
 
@@ -2600,11 +2608,7 @@ Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_n
   uint32_t type = op & 0xFF;
   bool shared = ulock_shared(type);
   if (!vm::range_in_guest(addr, ulock_64(type) ? 8 : 4)) return ulock_result(op, d::EFAULT_);
-  if (ulock_64(type)) {
-    uint64_t cur;
-    memcpy(&cur, gp<uint8_t>(addr), 8);
-    if (cur != value) return ulock_result(op, 0);
-  }
+  if (ulock_64(type) && (addr & 7)) return ulock_result(op, d::EINVAL_);
   struct timespec ts, *tp = nullptr;
   if (timeout_ns) {
     ts.tv_sec = static_cast<time_t>(timeout_ns / 1000000000ull);
@@ -2614,15 +2618,63 @@ Sys do_ulock_wait(uint32_t op, uint64_t addr, uint64_t value, uint64_t timeout_n
   // Unfair locks report the waiters that remain (process-private ones are counted here;
   // a shared one across processes reports one, which costs at most a needless wake).
   bool unfair = type == 2 || type == 4;
-  if (type == 2) ulock_waiter_enter(addr);
-  long r;
+  UlockWaiter waiter{addr};
+  if (type == 2 || type == 5) {
+    Hold h(g_ulock_waiters_lock);
+    if (type == 5) {
+      // Serialize the entire comparison and enrollment with private wake.
+      // A wake before FUTEX_WAIT changes the node, even for high-only edits.
+      uint64_t cur;
+      if (!guest_read(&cur, addr, sizeof cur)) return ulock_result(op, d::EFAULT_);
+      if (cur != value) return ulock_result(op, 0);
+      waiter.wide = true;
+    }
+    ulock_waiter_enter_locked(waiter);
+  }
+  int err = 0;
   {
     threads::BlockingGuard bg;
-    r = syscall(SYS_futex, addr, shared ? FUTEX_WAIT : FUTEX_WAIT_PRIVATE,
-                static_cast<uint32_t>(value), tp, 0, 0);
+    if (type == 5) {
+      if (syscall(SYS_futex, &waiter.notified, FUTEX_WAIT_PRIVATE, 0, tp, 0, 0) < 0) err = errno;
+    } else if (ulock_64(type)) {
+      // A different process can map this word at a different address. Keep
+      // the shared futex key and bound the low-half compare race by rechecking
+      // both halves. Never restart the caller's timeout on a slice boundary.
+      constexpr uint64_t slice = 100000000;
+      auto now_ns = []() -> uint64_t {
+        timespec now{};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        return static_cast<uint64_t>(now.tv_sec) * 1000000000 + now.tv_nsec;
+      };
+      const uint64_t start = timeout_ns ? now_ns() : 0;
+      for (;;) {
+        uint64_t cur;
+        if (!guest_read(&cur, addr, sizeof cur)) return ulock_result(op, d::EFAULT_);
+        if (cur != value) return ulock_result(op, 0);
+        if (thread_ending()) return ulock_result(op, d::EINTR_);
+        uint64_t ns = slice;
+        if (timeout_ns) {
+          const uint64_t elapsed = now_ns() - start;
+          if (elapsed >= timeout_ns) return ulock_result(op, d::ETIMEDOUT_);
+          if (timeout_ns - elapsed < ns) ns = timeout_ns - elapsed;
+        }
+        timespec part{0, static_cast<long>(ns)};
+        if (syscall(SYS_futex, addr, FUTEX_WAIT, static_cast<uint32_t>(value), &part, 0, 0) >= 0)
+          break;
+        if (errno == ETIMEDOUT) continue;
+        err = errno;
+        break;
+      }
+    } else if (syscall(SYS_futex, addr, shared ? FUTEX_WAIT : FUTEX_WAIT_PRIVATE,
+                       static_cast<uint32_t>(value), tp, 0, 0) < 0) {
+      err = errno;
+    }
   }
-  int err = r < 0 ? errno : 0;
-  uint64_t left = type == 2 ? static_cast<uint64_t>(ulock_waiter_leave(addr)) : 1;
+  if (type == 5) {
+    ulock_waiter_leave(waiter);
+    if (waiter.notified.load(std::memory_order_acquire)) return ulock_result(op, 0);
+  }
+  uint64_t left = type == 2 ? static_cast<uint64_t>(ulock_waiter_leave(waiter)) : 1;
   if (err == ETIMEDOUT) return ulock_result(op, d::ETIMEDOUT_);
   if (err == EINTR) return ulock_result(op, d::EINTR_);
   if (err && err != EAGAIN) return ulock_result(op, d::err(err));
@@ -2633,6 +2685,24 @@ Sys do_ulock_wake(uint32_t op, uint64_t addr) {
   uint32_t type = op & 0xFF;
   bool shared = ulock_shared(type);
   bool all = op & 0x100;  // ULF_WAKE_ALL
+  if (type == 5) {
+    if (!vm::range_in_guest(addr, 8)) return ulock_result(op, d::EFAULT_);
+    if (addr & 7) return ulock_result(op, d::EINVAL_);
+    Hold h(g_ulock_waiters_lock);
+    UlockWaiter* oldest = nullptr;
+    auto notify = [](UlockWaiter* w) {
+      w->notified.store(1, std::memory_order_release);
+      syscall(SYS_futex, &w->notified, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0);
+    };
+    for (auto* w = ulock_bucket(addr); w; w = w->next) {
+      if (!w->wide || w->addr != addr || w->notified.load(std::memory_order_relaxed)) continue;
+      oldest = w;
+      if (all) notify(w);
+    }
+    if (!oldest) return ulock_result(op, d::ENOENT_);
+    if (!all) notify(oldest);
+    return ulock_result(op, 0);
+  }
   long r = syscall(SYS_futex, addr, shared ? FUTEX_WAKE : FUTEX_WAKE_PRIVATE, all ? 0x7fffffff : 1, 0, 0, 0);
   if (r < 0) return ulock_result(op, d::err(errno));
   if (r == 0) return ulock_result(op, d::ENOENT_);
@@ -3967,7 +4037,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_psynch_rw_rdlock: return psynch_rw_lock(0, a);
     case B_psynch_rw_wrlock: return psynch_rw_lock(1, a);
     case B_psynch_rw_unlock: return psynch_rw_unlock(a);
-    case B_ulock_wait: return do_ulock_wait(static_cast<uint32_t>(a[0]), a[1], a[2], a[3] * 1000);
+    case B_ulock_wait:  // the original ABI takes a uint32_t timeout in microseconds
+      return do_ulock_wait(static_cast<uint32_t>(a[0]), a[1], a[2], static_cast<uint32_t>(a[3]) * 1000ull);
     case B_ulock_wait2: return do_ulock_wait(static_cast<uint32_t>(a[0]), a[1], a[2], a[3]);
     case B_ulock_wake: return do_ulock_wake(static_cast<uint32_t>(a[0]), a[1]);
     case B_mach_eventlink_signal: return eventlink_result(ipc::eventlink_signal(static_cast<uint32_t>(a[0])), 0);

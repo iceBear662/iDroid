@@ -142,7 +142,7 @@ bool surface_ram(int* fd, uint64_t* size);
 void surface_lock(uint32_t id, bool read_only);
 // Surface `id` is gone from every process. False where the host still uses its pages, which
 // then are no other surface's.
-bool surface_gone(uint32_t id);
+bool surface_gone(uint32_t id, bool probe = false);
 // The bytes IOSurface aligns the bytes per row and the plane offsets it works out to, so that the
 // host's GPU can lie a linear image over a surface's pages in place (kernel/iosurface.cpp). It is
 // the device info's linear_row_alignment, read as reims-vgpu's guest kext reads it: a power of two

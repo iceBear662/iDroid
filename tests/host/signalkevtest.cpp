@@ -6,6 +6,7 @@
 // for another process leave it quiet. The process watcher reads the process table only for
 // this process's EVFILT_PROC/EVFILT_SIGNAL knotes, however many other knotes it has, and not at
 // all once they are gone.
+#include "ipc_guest_read.h"
 #include <pthread.h>
 #include <unistd.h>
 
@@ -36,7 +37,7 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
 
 namespace ipc {
 bool peek(uint32_t, uint32_t*, uint32_t*) { return false; }
-uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) { return 0; }
+uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*, uint64_t*) { return 0; }
 void set_ready_hook(uint32_t, ReadyHook, uint64_t) {}
 void set_ready_batch_hook(ReadyBatchHook) {}
 void clear_ready_hook(uint32_t, uint64_t) {}

@@ -628,6 +628,13 @@ if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then
     [ "$src" = kernel/main.cpp ] && continue
     o="$WQOBJ/$(basename "$src").o"
     wq_objs="$wq_objs $o"
+    # Only this fixture passes native stack event arrays to the full kernel.
+    if [ "$src" = kernel/kevent.cpp ]; then
+      spawn "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -fno-stack-protector \
+        -Dguest_read=workq_test_read -Dguest_write=workq_test_write -include tests/host/ipc_guest_read.h \
+        -c "$src" -o "$o"
+      continue
+    fi
     spawn "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -fno-stack-protector -c "$src" -o "$o"
   done
   wait_pool

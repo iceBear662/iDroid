@@ -1,6 +1,8 @@
 # iDroid 内核交接
 
-**接手点为 `codex/stable` 上的 `c8f568a`。** 这是日用稳定性候选版，尚未在 Android 上启动验证。当前最重要的工作是在隔离实例完成设备验收。请先读 [AGENTS.md](AGENTS.md) 和[测试结果](docs/handoff/results.md)。
+请先看[审计修复进度与下一步](KERNEL_PROGRESS.md)。[日用优化路线](docs/handoff/daily-kernel.md)记录了审计之前的工作。
+
+**当前候选为本地分支 `codex/helper-exit`，基于 `codex/stable` 的 `e78aebb`。** 设备版 575 已完成上一轮基础验收。新候选尚未部署。请先读 [AGENTS.md](AGENTS.md) 和[本轮复现与验收步骤](docs/handoff/helper-exit.md)。[上一轮记录](docs/handoff/results.md)保留供对照。
 
 | 阶段 | 本地提交 | GitHub 提交 | 阅读材料 |
 |---|---|---|---|
@@ -17,7 +19,7 @@
 ## 下一位 Agent 的工作顺序
 
 1. 按[构建说明](docs/building.md)和[开发说明](docs/development.md)准备隔离实例。先验证 Mach 队列、端口销毁、压力通知、UDP 转换和线程退出。记录代码版本、构建参数、设备、宿主版本和每项退出码。
-2. 在匹配版本的 macOS 客体运行[六项回归](tests/guest/runtime_regression.py)。失败先单项复现，对照[旧设备基线](docs/handoff/guest-baseline.md)。不要把旧设备当作 P1 实测。
+2. 在匹配版本的 macOS 客体运行[八项回归](tests/guest/runtime_regression.py)。失败先单项复现，对照[旧设备基线](docs/handoff/guest-baseline.md)。不要把旧设备当作 P1 实测。
 3. 对照同一设备上的空闲、流式回复、窗口切换、退出重开和睡眠恢复。记录 CPU 时间差、RSS、内存峰值、残留助手、保存延迟和数据重开结果。确认 WidgetKit 实际刷新与控件执行，跟踪 Siri 相关进程启动次数。不要通过禁用组件掩盖重试。
 4. 对未通过项目保留复现条件，先写回归再改代码。优先处理卡死、数据损坏和应用退出失败。系统调用按应用真实失败路径核验，[静态清单](docs/handoff/P1-syscalls.csv)仅供筛查。
 
