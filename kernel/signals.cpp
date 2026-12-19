@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "thread_usage.h"
 #include "signals.h"
 
 #include <asm/sigcontext.h>
@@ -845,6 +846,8 @@ void set_dispatchqueue_offset(uint64_t off) {
   __atomic_store_n(&g_dispatchqueue_offset, off, __ATOMIC_RELAXED);
 }
 
+static ThreadUsage g_usage[4096]{};
+
 int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count) {
   if (!out || !count) return 4;
   ThreadHost* th = (port && g_tls_th &&
@@ -854,6 +857,7 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
   if (!th) return 4;  // KERN_INVALID_ARGUMENT
 
   const bool self = (th == g_tls_th);
+  const uint64_t identity = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
   const int32_t host_tid = th->host_tid;
   const uint64_t tsd = __atomic_load_n(&th->tsd, __ATOMIC_RELAXED);
   const int32_t susp = load(&th->suspend_count);
@@ -922,6 +926,14 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     if (ps != ProcStat::kOk) return thread_gone(host_tid) ? 4 : 5;  // KERN_INVALID_ARGUMENT / KERN_FAILURE
   }
 
+  int32_t usage = 0;
+  timespec now{};
+  if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+    uint64_t us = static_cast<uint64_t>(now.tv_sec) * 1000000 + now.tv_nsec / 1000;
+    usage = g_usage[static_cast<uint32_t>(host_tid) % 4096].sample(
+        identity, host_tid, us, user_us + sys_us);
+  }
+
   int32_t run_state = 1;  // TH_STATE_RUNNING
   if (susp > 0 || st == 'T' || st == 't') run_state = 2;       // TH_STATE_STOPPED
   else if (!self && (st == 'S' || st == 'D')) run_state = 3;   // TH_STATE_WAITING
@@ -935,7 +947,7 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     int32_t info[10] = {};
     split_tv(user_us, &info[0], &info[1]);
     split_tv(sys_us, &info[2], &info[3]);
-    info[4] = 0;          // cpu_usage (placeholder)
+    info[4] = usage;      // TH_USAGE_SCALE = 1000
     info[5] = 1;          // POLICY_TIMESHARE
     info[6] = run_state;  // run_state
     info[7] = 0;          // flags
@@ -947,10 +959,10 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
   }
 
   // THREAD_EXTENDED_INFO (28 words, 112 bytes): measured CPU times plus placeholder
-  // cpu_usage/sleep_time (0) and default Mach timeshare priorities (31/31/63).
+  // sleep_time (0) and default Mach timeshare priorities (31/31/63).
   uint8_t ext[112] = {};
   uint64_t times_ns[2] = {user_us * 1000ull, sys_us * 1000ull};
-  int32_t meta[8] = {0, 1 /*POLICY_TIMESHARE*/, run_state, 0, 0, 31, 31, 63};
+  int32_t meta[8] = {usage, 1 /*POLICY_TIMESHARE*/, run_state, 0, 0, 31, 31, 63};
   memcpy(ext, times_ns, 16);
   memcpy(ext + 16, meta, 32);
   read_proc_thread_comm(host_tid, reinterpret_cast<char*>(ext + 48));
@@ -2136,6 +2148,11 @@ void guest_signals_reset_default(uint32_t dmask) {
 }
 
 void guest_signals_on_fork(ThreadHost* th) {
+  // Only this thread survived. A copied sampler may have been busy at fork.
+  for (auto& sample : g_usage) {
+    if (sample.wall) sample.wall = 0;
+    if (sample.busy.test(std::memory_order_relaxed)) sample.busy.clear(std::memory_order_relaxed);
+  }
   g_sigact_lock.store(0, std::memory_order_relaxed);
   __atomic_store_n(&g_pending_guest_sigs, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&g_need_reap_children, 0, __ATOMIC_RELAXED);

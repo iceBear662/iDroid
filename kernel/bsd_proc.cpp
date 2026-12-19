@@ -130,7 +130,8 @@ void task_counters(int hp, uint8_t (&b)[96], bool want_vsize) {
   const uint64_t freq = commpage::frequency();
   uint64_t rsz = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
   uint64_t gv = want_vsize ? proc::guest_vsize(hp) : 0;
-  uint64_t values[] = {gv ? gv : rsz, rsz, user * freq / hz, system * freq / hz};
+  auto ticks = [=](uint64_t t) { return (t / hz) * freq + (t % hz) * freq / hz; };
+  uint64_t values[] = {gv > rsz ? gv : rsz, rsz, ticks(user), ticks(system)};
   memcpy(b, values, sizeof values);
   uint32_t faults[] = {static_cast<uint32_t>(minor + major), static_cast<uint32_t>(major)};
   memcpy(b + 52, faults, sizeof faults);
@@ -316,17 +317,21 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       };
       auto taskinfo = [pid](uint8_t* b) {
         uint8_t task[96] = {};
-        uint64_t vsz = 1ull << 32, rsz = 64ull << 20;
-        memcpy(task, &vsz, 8);
-        memcpy(task + 8, &rsz, 8);
         int hp = proc::host_pid_of(pid);
+        if (hp <= 0) return false;
         task_counters(hp, task);
         proc::Memory m{};
         if (proc::memory(hp, m)) {
+          uint64_t sizes[2];
+          memcpy(sizes, task, sizeof sizes);
+          if (!sizes[1]) sizes[1] = m.resident;
+          if (sizes[0] < sizes[1]) sizes[0] = sizes[1];
+          memcpy(task, sizes, sizeof sizes);
           uint32_t csw = static_cast<uint32_t>(m.csw);
           memcpy(task + 80, &csw, 4);  // pti_csw
         }
         memcpy(b, task, sizeof task);
+        return true;
       };
       switch (flavor) {
         case 1: {  // PROC_PIDLISTFDS: array of { int32_t proc_fd; uint32_t proc_fdtype; }
@@ -364,7 +369,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           if (!can_inspect(pid, caller)) return Sys::fail(d::EPERM_);
           uint8_t b[136 + 96] = {};
           bsdinfo(b);
-          taskinfo(b + 136);
+          if (!taskinfo(b + 136)) return Sys::fail(d::ESRCH_);
           return copy_out(buf, cap, b, sizeof b);
         }
         case 3: {  // PROC_PIDTBSDINFO
@@ -413,7 +418,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
         case 4: {  // PROC_PIDTASKINFO
           if (!can_inspect(pid, caller)) return Sys::fail(d::EPERM_);
           uint8_t b[96] = {};
-          taskinfo(b);
+          if (!taskinfo(b)) return Sys::fail(d::ESRCH_);
           return copy_out(buf, cap, b, sizeof b);
         }
         case 8: case 22: case 23: {  // PROC_PIDREGIONPATHINFO[2|3]: proc_regioninfo (96) + vnode_info_path (1176)

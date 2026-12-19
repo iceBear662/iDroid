@@ -830,17 +830,19 @@ int task_of_pid(int32_t pid) {
 }
 
 // A guest exec replaces mappings in place: Linux never gets an execve on which
-// to close the child's copy of a parent's exec notification pipe. Do not sweep
+// to close the child's copy of a parent's notification pipe or IPC socket. Do not sweep
 // host O_CLOEXEC descriptors (the log, event watches and internal pipes).
 // Fork copies this table. Check both inode and current flags to tolerate close,
 // fd reuse and a later F_SETFD or spawn inherit action clearing the flag.
+static std::atomic<mode_t> exec_types[fileport::kOpenFiles]{};
 static std::atomic<ino_t> exec_pipes[fileport::kOpenFiles]{};
 static std::atomic<int> exec_pipe_end{0};
 
 void mark_exec_pipe(int fd) {
   if (fd < 0 || fd >= static_cast<int>(fileport::kOpenFiles) || fd == kLogFd) return;
   struct stat st{};
-  if (fstat(fd, &st) != 0 || !S_ISFIFO(st.st_mode)) return;
+  if (fstat(fd, &st) != 0 || !(S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) return;
+  exec_types[fd].store(st.st_mode & S_IFMT);
   exec_pipes[fd].store(st.st_ino);
   int end = exec_pipe_end.load();
   while (end <= fd && !exec_pipe_end.compare_exchange_weak(end, fd + 1)) {}
@@ -849,13 +851,12 @@ void mark_exec_pipe(int fd) {
 static void close_exec_pipes() {
   const int end = exec_pipe_end.exchange(0);
   for (int fd = 0; fd < end; ++fd) {
-    const ino_t ino = exec_pipes[fd].load();
+    const ino_t ino = exec_pipes[fd].exchange(0);
     if (!ino) continue;
-    exec_pipes[fd].store(0);
     const int flags = fcntl(fd, F_GETFD);
     struct stat st{};
     if (flags < 0 || !(flags & FD_CLOEXEC) || fstat(fd, &st) != 0 ||
-        !S_ISFIFO(st.st_mode) || st.st_ino != ino) continue;
+        (st.st_mode & S_IFMT) != exec_types[fd].load() || st.st_ino != ino) continue;
     if (kevent::fd_closed(fd) != 0) continue;
     trap::net_fd_closed(fd);
     close(fd);

@@ -338,6 +338,7 @@ void note_copy(uint64_t, uint64_t, uint64_t) {}
 }  // namespace isa_compat
 
 namespace commpage {
+uint64_t frequency() { return 24000000; }
 uint64_t absolute_time() { return 0; }
 }  // namespace commpage
 

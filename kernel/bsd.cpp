@@ -2768,6 +2768,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_exit: do_exit(static_cast<int>(a[0]));
     case B_read: case B_read_nocancel: {
       const int fd = static_cast<int>(a[0]);
+      if (kevent::is_kqueue(fd)) return Sys::fail(d::EBADF_);
       threads::BlockingGuard bg(threads::fd_may_block(fd));
       ssize_t r = read(fd, gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EFAULT && memobj::prepare_write(a[1], a[2]))
@@ -2776,6 +2777,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_write: case B_write_nocancel: case B_guarded_write_np: {
       int fd = static_cast<int>(a[0]);
+      if (kevent::is_kqueue(fd)) return Sys::fail(d::EBADF_);
       if (torch::is_inherited_writable(fd)) return Sys::fail(d::EPERM_);
       bool guarded = n == B_guarded_write_np;
       const uint64_t* args = a + (guarded ? 2 : 1);  // skip guard*
@@ -2826,6 +2828,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return transfer(a[0], true, host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4]))));
     case B_readv: case B_readv_nocancel: {
       const int fd = static_cast<int>(a[0]);
+      if (kevent::is_kqueue(fd)) return Sys::fail(d::EBADF_);
       threads::BlockingGuard bg(threads::fd_may_block(fd));
       auto* iov = gp<iovec>(a[1]);
       int cnt = static_cast<int>(a[2]);
@@ -2840,6 +2843,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_writev: case B_writev_nocancel: case B_guarded_writev_np: {
       int fd = static_cast<int>(a[0]);
+      if (kevent::is_kqueue(fd)) return Sys::fail(d::EBADF_);
       if (torch::is_inherited_writable(fd)) return Sys::fail(d::EPERM_);
       bool guarded = n == B_guarded_writev_np;
       const uint64_t* args = a + (guarded ? 2 : 1);

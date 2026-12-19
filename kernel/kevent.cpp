@@ -1748,6 +1748,15 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
 
 struct QueueFd { int fd, queue; };
 std::vector<QueueFd> g_queue_fds;
+// Writers hold g_lock. Ordinary read/write must not take it or touch the
+// readiness eventfd. Exceptional high descriptors use the full lookup.
+std::atomic<uint64_t> g_queue_bits[kSockBits / 64]{};
+
+void register_queue_fd(int fd, int queue) {
+  g_queue_fds.push_back({fd, queue});
+  if (static_cast<unsigned>(fd) < kSockBits)
+    g_queue_bits[fd / 64].fetch_or(1ull << (fd % 64), std::memory_order_release);
+}
 
 int kq_from_fd(int fd) {
   for (auto entry : g_queue_fds)
@@ -1762,6 +1771,8 @@ void release_queue_fd(int fd) {
     int queue = entry.queue;
     entry = g_queue_fds.back();
     g_queue_fds.pop_back();
+    if (static_cast<unsigned>(fd) < kSockBits)
+      g_queue_bits[fd / 64].fetch_and(~(1ull << (fd % 64)), std::memory_order_release);
     Kq& q = g_kqs[queue];
     if (q.fd != fd) return;
     for (auto other : g_queue_fds) {
@@ -2177,7 +2188,7 @@ void fd_duplicated(int from, int to) {
   KevHold h;
   release_queue_fd(to);
   if (int queue = kq_from_fd(from); queue >= 0) {
-    g_queue_fds.push_back({to, queue});
+    register_queue_fd(to, queue);
     mark_tracked_fd(to);
   }
   forget_socket(to);
@@ -2406,6 +2417,7 @@ static void reset_queues(bool exec) {
   }
   for (auto entry : g_queue_fds) close(entry.fd);
   g_queue_fds.clear();
+  for (auto& word : g_queue_bits) word.store(0, std::memory_order_release);
   g_replacing.clear();
   g_workq_kq = -1;
   g_wl_watch_armed = false;
@@ -2450,6 +2462,9 @@ bool watch_network(int fd) {
 }
 
 bool is_kqueue(int fd) {
+  if (fd < 0) return false;
+  if (fd < kSockBits)
+    return (g_queue_bits[fd / 64].load(std::memory_order_acquire) >> (fd % 64)) & 1;
   KevHold h;
   return kq_from_fd(fd) >= 0;
 }
@@ -2466,7 +2481,7 @@ trap::Sys kqueue_create() {
       g_kqs[i].used = true;
       g_kqs[i].workq = false;
       g_kqs[i].fd = fd;
-      g_queue_fds.push_back({fd, i});
+      register_queue_fd(fd, i);
       g_kqs[i].knote_head = 0;
       g_kqs[i].active_head = 0;
       g_kqs[i].active_refs = 0;

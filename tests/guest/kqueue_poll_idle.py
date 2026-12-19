@@ -44,3 +44,37 @@ with closing(select.kqueue()) as queue:
         for rd, wr in pairs:
             os.close(rd)
             os.close(wr)
+
+# A duplicated queue must never expose the internal eventfd to guest I/O.
+with closing(select.kqueue()) as queue:
+    fd = os.dup(queue.fileno())
+    rd, wr = os.pipe()
+    try:
+        def change(flags):
+            queue.control([select.kevent(rd, filter=select.KQ_FILTER_READ,
+                                         flags=flags)], 0, 0)
+        def ready(timeout=0):
+            return bool(select.select([fd], [], [], timeout)[0])
+        change(select.KQ_EV_ADD | select.KQ_EV_CLEAR)
+        os.write(wr, b"x")
+        assert ready(1)
+        data = (1).to_bytes(8, "little")
+        for op in (lambda: os.read(fd, 8), lambda: os.readv(fd, [bytearray(8)]),
+                   lambda: os.write(fd, data), lambda: os.writev(fd, [data])):
+            try:
+                op()
+            except OSError:
+                pass
+            else:
+                raise AssertionError("raw queue I/O allowed")
+            assert ready()
+        change(select.KQ_EV_DISABLE)
+        assert not ready()
+        change(select.KQ_EV_ENABLE)
+        assert ready(1)
+        change(select.KQ_EV_DELETE)
+        assert not ready()
+    finally:
+        for descriptor in (rd, wr, fd):
+            os.close(descriptor)
+print("PASS queue alias, raw I/O, disable, enable, delete")

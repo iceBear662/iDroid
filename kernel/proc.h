@@ -19,7 +19,7 @@ namespace idroid::proc {
 // Sets up the process table with the first process (pid 1, task 0).
 void init_first(int32_t pid);
 
-// Remember explicit guest close-on-exec requests for pipes only.
+// Remember explicit guest close-on-exec requests for pipes and sockets only.
 void mark_exec_pipe(int fd);
 int32_t self_pid();
 

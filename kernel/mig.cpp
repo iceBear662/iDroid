@@ -265,9 +265,11 @@ uint64_t host_page_size() {
 // Stack-only /proc/<pid>/status reader for RSS and peak RSS (VmHWM), paired with
 // vm::mapped_bytes() for guest virtual_size (excluding vm::reserve_all()'s PROT_NONE
 // reservation). Self queries cache RSS/peak for 50 ms keyed by host PID (reset on fork).
-void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_t* rss_peak_out) {
+void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_t* rss_peak_out,
+                   proc::Memory* detail = nullptr) {
   static std::atomic<pid_t> s_cached_pid{0};
   static std::atomic<uint64_t> s_last_ms{0};
+  static std::atomic<uint64_t> s_anon{0}, s_file{0}, s_swap{0};
   static std::atomic<uint64_t> s_rss{0};
   static std::atomic<uint64_t> s_rss_peak{0};
   const pid_t self_pid = hpid <= 0 ? getpid() : 0;
@@ -285,11 +287,18 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
         if (vsize < rss) vsize = rss;
         *vsize_out = vsize;
         *rss_out = rss;
+        if (detail) {
+          detail->anon = s_anon.load(std::memory_order_relaxed);
+          detail->file = s_file.load(std::memory_order_relaxed);
+          detail->swap = s_swap.load(std::memory_order_relaxed);
+        }
         *rss_peak_out = peak;
         return;
       }
     }
   }
+  proc::Memory parts{};
+  bool have_anon = false;
   uint64_t host_vsize = 0, rss = 0, hwm = 0;
   char path[48];
   if (hpid > 0) path::format_proc_pid(path, sizeof path, hpid, "/status");
@@ -310,6 +319,10 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
         while (*p >= '0' && *p <= '9') kb = kb * 10 + static_cast<uint64_t>(*p++ - '0');
         return kb * 1024ull;
       };
+      have_anon = strstr(buf, "\nRssAnon:") != nullptr;
+      parts.anon = parse_kb("\nRssAnon:");
+      parts.file = parse_kb("\nRssFile:");
+      parts.swap = parse_kb("\nVmSwap:");
       host_vsize = parse_kb("\nVmSize:");
       hwm = parse_kb("\nVmHWM:");
       rss = parse_kb("\nVmRSS:");
@@ -340,6 +353,8 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
       }
     }
   }
+  if (!have_anon) parts.anon = rss;
+  if (detail) *detail = parts;
   uint64_t peak = hwm > rss ? hwm : rss;
   uint64_t vsize = 0;
   if (hpid <= 0) {
@@ -351,6 +366,9 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
              !s_rss_peak.compare_exchange_weak(prev_peak, peak, std::memory_order_relaxed)) {}
       if (prev_peak > peak) peak = prev_peak;
     }
+    s_anon.store(parts.anon, std::memory_order_relaxed);
+    s_file.store(parts.file, std::memory_order_relaxed);
+    s_swap.store(parts.swap, std::memory_order_relaxed);
     s_rss.store(rss, std::memory_order_relaxed);
     s_last_ms.store(now_ms, std::memory_order_relaxed);
     vsize = vm::mapped_bytes();
@@ -666,7 +684,8 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
       int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
       uint64_t vsize = 0, rss = 0, rss_peak = 0;
       if (pid > 0 && pid != proc::self_pid() && hpid <= 0) return 0;
-      read_task_mem(hpid, &vsize, &rss, &rss_peak);
+      proc::Memory parts{};
+      read_task_mem(hpid, &vsize, &rss, &rss_peak, &parts);
       uint64_t remaining = limit_bytes_remaining_for_rss(rss);
       uint8_t raw[372] = {};
       auto put64 = [&](size_t off, uint64_t val) { memcpy(raw + off, &val, 8); };
@@ -676,12 +695,13 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
       put32(12, vm::kPage);       // page_size
       put64(16, rss);             // resident_size
       put64(24, rss_peak);        // resident_size_peak
-      put64(48, rss);             // internal
+      put64(48, parts.anon);      // internal
       put64(56, rss_peak);        // internal_peak
-      put64(144, rss);            // phys_footprint
+      put64(64, parts.file);      // external
+      put64(144, parts.footprint());  // phys_footprint
       put64(152, vm::kGuestLo);   // min_address
       put64(160, vm::guest_hi()); // max_address
-      put64(168, rss_peak);       // ledger_phys_footprint_peak
+      put64(168, rss_peak > parts.footprint() ? rss_peak : parts.footprint());  // estimated peak
       put64(336, remaining);      // limit_bytes_remaining
       uint32_t n = cap < 93 ? cap : 93;
       memcpy(out, raw, n * 4);

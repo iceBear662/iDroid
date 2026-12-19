@@ -326,6 +326,15 @@ void test_large_sparse_and_truncation() {
   int kq_fd = static_cast<int>(kr.v0);
   int kq = kq_slot_of(kq_fd);
 
+  check(is_kqueue(kq_fd), "queue descriptor registered");
+  int alias = dup(kq_fd);
+  check(alias >= 0, "dup queue");
+  fd_duplicated(kq_fd, alias);
+  check(is_kqueue(alias), "dup registered");
+  fd_closed(alias);
+  check(!is_kqueue(alias) && is_kqueue(kq_fd), "only original remains");
+  close(alias);
+
   constexpr int kIdleUsers = 60;
   constexpr int kIdlePorts = 60;
   constexpr int kIdlePipes = 30;
@@ -422,6 +431,7 @@ void test_large_sparse_and_truncation() {
   for (int j = 0; j < 7; ++j) check(seen[j], "trunc: every event delivered");
 
   fd_closed(kq_fd);
+  check(!is_kqueue(kq_fd), "queue descriptor released");
   close(kq_fd);
   for (int i = 0; i < kIdlePipes; ++i) {
     fd_closed(pipes[i][0]);
