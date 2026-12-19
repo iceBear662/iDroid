@@ -140,6 +140,15 @@ void mark(uint64_t addr, uint64_t len, bool used) {
   g_vm_used.swap(next);
 }
 
+bool claim_free(uint64_t addr, uint64_t len) {
+  std::lock_guard<std::mutex> g(g_vm_mu);
+  for (const auto& r : g_vm_used)
+    if (r.first < addr + len && r.second > addr) return false;
+  g_vm_used.emplace_back(addr, addr + len);
+  std::sort(g_vm_used.begin(), g_vm_used.end());
+  return true;
+}
+
 bool is_free(uint64_t addr, uint64_t len) {
   if (!len) return true;
   const uint64_t lo = round_down(addr);
@@ -530,10 +539,31 @@ int main() {
     memobj::procmap_query_enabled().store(saved_query, std::memory_order_relaxed);
   }
 
+  {
+    uint64_t eid = 0;
+    uint32_t port = make_4page_entry(0x70, &eid);
+    uint64_t va = map_remote_4page(1, eid, PROT_READ);
+    uint64_t local = va + vm::kPage;
+    check(!vm::map_anon(&local, vm::kPage, 0, 0, PROT_READ | PROT_WRITE),
+          "local allocation inside pending mapping");
+    auto* p = reinterpret_cast<volatile uint8_t*>(local);
+    *p = 0xa5;
+    check(!memobj::on_remote_fault(va) && *p == 0xa5,
+          "lazy mapping cannot replace a live interior page");
+    unmap_backing(va, 4 * vm::kPage);
+    ipc::port_deallocate(port);
+  }
+
   // 1. Prefix partial deallocation: unmap page 0 of [0..4), keep pages [1..4).
   {
     uint64_t eid = 0;
     uint32_t port = make_4page_entry(0x10, &eid);
+    uint64_t invalid = 0;
+    const uint64_t beyond = uint64_t{1} << 63;
+    check(memobj::map_entry_remote(1, eid, &invalid, vm::kPage, 0, 1, beyond, false, PROT_READ) == 4 &&
+              invalid == 0, "remote mapping rejects an unrepresentable file offset");
+    check(memobj::map_entry(eid, &invalid, vm::kPage, 0, 1, beyond, false, PROT_READ) == 4 &&
+              invalid == 0, "local mapping rejects an unrepresentable file offset");
     uint64_t va = map_remote_4page(1, eid, PROT_READ);
     unmap_backing(va, vm::kPage);
     check(!memobj::on_remote_fault(va), "prefix unmap: page 0 is unmapped");

@@ -259,6 +259,15 @@ void mark(uint64_t addr, uint64_t len, bool v) {
   }
 }
 
+bool claim_free(uint64_t addr, uint64_t len) {
+  if (!len || ((addr | len) & (kPage - 1)) || !range_in_guest(addr, len)) return false;
+  Guard guard;
+  const uint64_t p = (addr - kGuestLo) / kPage, n = len / kPage;
+  if (first_used_in_range(p, n) != UINT64_MAX) return false;
+  set_range(p, n, true);
+  return true;
+}
+
 bool is_free(uint64_t addr, uint64_t len) {
   if (!range_in_guest(addr, len)) return false;
   Guard g;

@@ -379,15 +379,15 @@ void drop_ref(int i) {
 // Serializes the size check, ftruncate, and metadata update under g->lock so
 // concurrent growers cannot shrink a larger extension. Caller holds a live pin
 // on file_id (ports >= 1).
-void grow_backing_file(int fd, int file_id, uint64_t need_size) {
-  if (file_id <= 0 || file_id >= kEntries) return;
+bool grow_backing_file(int fd, int file_id, uint64_t need_size) {
+  if (file_id <= 0 || file_id >= kEntries) return false;
   shm::Hold h(g->lock);
   Entry& e = g->entries[file_id];
-  if (!e.used || e.backing != 0) return;
+  if (!e.used || e.backing != 0) return false;
   const uint64_t cur = e.file_size.load(std::memory_order_relaxed);
-  if (need_size <= cur) return;
+  if (need_size <= cur) return true;
   struct stat st {};
-  if (fstat(fd, &st) != 0 || st.st_size < 0) return;
+  if (fstat(fd, &st) != 0 || st.st_size < 0) return false;
   uint64_t actual = static_cast<uint64_t>(st.st_size);
   if (actual < need_size && need_size <= static_cast<uint64_t>(INT64_MAX)) {
     int rc;
@@ -400,6 +400,7 @@ void grow_backing_file(int fd, int file_id, uint64_t need_size) {
     e.file_size.store(actual, std::memory_order_release);
     e.ref_state.fetch_add(kSizeSeqStep, std::memory_order_acq_rel);
   }
+  return actual >= need_size;
 }
 
 // Frees entry i: its file goes; pages still mapped somewhere stay with those mappings.
@@ -649,7 +650,7 @@ bool map_private_exec_from_fd(int fd, uint64_t addr, uint64_t len, uint64_t offs
   return true;
 }
 
-bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offset, int prot,
+bool install_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offset, int prot,
                         bool copy, bool imm) {
   const bool use_private = copy || imm;
   char p[path::kMax + 64];
@@ -661,7 +662,6 @@ bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offse
     bool ok = map_private_exec_from_fd(fd, addr, len, offset, prot);
     close(fd);
     if (!ok) return false;
-    vm::mark(addr, len, true);
     return true;
   }
   void* r = mmap(reinterpret_cast<void*>(addr), len, prot,
@@ -671,7 +671,6 @@ bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offse
     close(fd);
     if (prot & PROT_EXEC)
       __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
-    vm::mark(addr, len, true);
     bump_maps_gen();
     return true;
   }
@@ -679,10 +678,19 @@ bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offse
     bool ok = map_private_exec_from_fd(fd, addr, len, offset, prot);
     close(fd);
     if (!ok) return false;
-    vm::mark(addr, len, true);
     return true;
   }
   close(fd);
+  return false;
+}
+
+bool realize_remote_map(int32_t eid, uint64_t addr, uint64_t len, uint64_t offset, int prot,
+                        bool copy, bool imm) {
+  // The sender cannot inspect the receiver's live allocator. In particular
+  // an inherited mapping may occupy the address when the first fault arrives.
+  if (!vm::claim_free(addr, len)) return false;
+  if (install_remote_map(eid, addr, len, offset, prot, copy, imm)) return true;
+  vm::mark(addr, len, false);
   return false;
 }
 
@@ -2403,13 +2411,17 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   }
 
   const uint64_t file_off = e.base + offset;
+  if (file_off > INT64_MAX || len > INT64_MAX - file_off) return 4;
   const bool use_private = copy || e.immutable;
   const bool need_grow = e.backing == 0 && file_off + len > backing_size;
   int fd = fd_for(file_id, /*rdonly=*/use_private && !need_grow);
   if (fd < 0) return 4;
   // The mapping may reach past the object's end (rounded sizes, offsets into it): grow
   // the file so those pages read as zeros instead of raising SIGBUS.
-  if (need_grow) grow_backing_file(fd, file_id, file_off + len);
+  if (need_grow && !grow_backing_file(fd, file_id, file_off + len)) {
+    close(fd);
+    return 3;
+  }
   uint64_t addr = *addr_io;
   // Reserve the range like an anonymous allocation, then put the object there.
   int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
@@ -2727,11 +2739,17 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     }
   }
   const uint64_t file_off = e.base + offset;
+  if (file_off > INT64_MAX || len > INT64_MAX - file_off) {
+    port_gone(static_cast<uint64_t>(file_id));
+    return 4;
+  }
   if (e.backing == 0 && file_off + len > backing_size) {
     int fd = fd_for(file_id, false);
-    if (fd >= 0) {
-      grow_backing_file(fd, file_id, file_off + len);
-      close(fd);
+    const bool grown = fd >= 0 && grow_backing_file(fd, file_id, file_off + len);
+    if (fd >= 0) close(fd);
+    if (!grown) {
+      port_gone(static_cast<uint64_t>(file_id));
+      return 3;
     }
   }
   uint64_t align = vm::kPage;

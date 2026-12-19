@@ -903,6 +903,15 @@ ssize_t icmp_recv_packet(int fd, uint8_t* dst_buf, size_t dst_cap, int flags,
 // translations for up to 2 s (1 s when none is found), invalidated immediately
 // when NECP observes a route change or across fork/exec resets.
 std::atomic<uint64_t> g_host_ifindex_cache{0};
+std::atomic<uint32_t> g_ifindex_invalidation{0};
+
+void invalidate_host_ifindex() {
+  // A zero time tag marks an invalid entry. Give each invalidation a
+  // distinct value so an older in-flight lookup cannot refill even an
+  // already empty cache after a route change.
+  const uint32_t marker = g_ifindex_invalidation.fetch_add(1, std::memory_order_relaxed) + 1;
+  g_host_ifindex_cache.store(marker, std::memory_order_release);
+}
 
 // Resolve the active non-loopback host interface backing guest en0 (index 4).
 // Prefers non-point-to-point broadcast/multicast interfaces (wlan0/eth0) so link-local IPv6
@@ -910,12 +919,12 @@ std::atomic<uint64_t> g_host_ifindex_cache{0};
 uint32_t default_host_ifindex() {
   uint32_t tag = static_cast<uint32_t>(commpage::absolute_time() / commpage::kFrequency) + 1u;
   if (tag == 0) tag = 1u;
-  const uint64_t cached = g_host_ifindex_cache.load(std::memory_order_relaxed);
+  uint64_t cached = g_host_ifindex_cache.load(std::memory_order_acquire);
   const uint32_t cached_tag = static_cast<uint32_t>(cached >> 32);
   if (cached_tag != 0) {
     const uint32_t cached_idx = static_cast<uint32_t>(cached);
     const uint32_t ttl_s = cached_idx > 1 ? 2u : 1u;
-    if (static_cast<uint32_t>(tag - cached_tag) <= ttl_s) return cached_idx;
+    if (static_cast<uint32_t>(tag - cached_tag) < ttl_s) return cached_idx;
   }
   uint32_t best = 0, fallback_p2p = 0;
   const uint32_t src4 = net_ipv4_source();
@@ -999,7 +1008,10 @@ uint32_t default_host_ifindex() {
     freeifaddrs(list);
   }
   const uint32_t resolved = best > 1 ? best : (fallback_p2p > 1 ? fallback_p2p : 0);
-  g_host_ifindex_cache.store((static_cast<uint64_t>(tag) << 32) | resolved, std::memory_order_relaxed);
+  const uint64_t entry = (static_cast<uint64_t>(tag) << 32) | resolved;
+  if (!g_host_ifindex_cache.compare_exchange_strong(cached, entry, std::memory_order_acq_rel) &&
+      static_cast<uint32_t>(cached >> 32) == tag)
+    return static_cast<uint32_t>(cached);  // another lookup published first
   return resolved;
 }
 
@@ -3711,7 +3723,7 @@ void refresh_route() {
     generation = std::max(generation, state.generation + different);
   }
   if (!changed) return;
-  g_host_ifindex_cache.store(0, std::memory_order_relaxed);
+  invalidate_host_ifindex();
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
@@ -4224,7 +4236,7 @@ void necp_after_fork() { g_meta_lock.unlock(); g_ctl_lock.unlock(); g_necp_lock.
 // XNU necp_open sets FP_CLOFORK and FP_CLOEXEC. A plain duplicate clears
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
 void necp_reset(NecpReset how) {
-  g_host_ifindex_cache.store(0, std::memory_order_relaxed);
+  invalidate_host_ifindex();
   if (how != NecpReset::Exec) {
     for (auto& w : g_local_dgram_state) w.store(0, std::memory_order_relaxed);
   } else {
