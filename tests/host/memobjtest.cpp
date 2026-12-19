@@ -2166,10 +2166,12 @@ int main() {
       if (memobj::make_entry(&sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &p) != 0 || !p)
         fatal("orphan gc: 14c make_entry failed");
       uint64_t eid = 0;
-      ipc::kobject_of(p, &eid);
+      entry_of(p, &eid);
       uint64_t va = mapped_base + static_cast<uint64_t>(i) * (2 * vm::kPage);
-      if (memobj::map_entry(eid, &va, vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) != 0)
-        fatal("orphan gc: 14c map_entry failed");
+      int map_error = memobj::map_entry(eid, &va, vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE);
+      if (map_error != 0)
+        fatal("orphan gc: 14c map_entry failed at i=%d va=%#llx rc=%d free=%d", i,
+              (unsigned long long)va, map_error, (int)vm::is_free(va, vm::kPage));
       ipc::port_deallocate(p);
     }
     // One allocation triggers a single scan that advances dead_collect_at = remaining_dead + 64.
@@ -2195,7 +2197,7 @@ int main() {
       if (memobj::make_entry(&sz, 0, PROT_READ | PROT_WRITE | kNamedCreate, 0, &p) != 0 || !p)
         fatal("orphan gc: 14c big make_entry failed");
       uint64_t eid = 0;
-      ipc::kobject_of(p, &eid);
+      entry_of(p, &eid);
       uint64_t va = big_base + static_cast<uint64_t>(i) * (2 * kBigSize);
       if (memobj::map_entry(eid, &va, kBigSize, 0, 0, 0, false, PROT_READ | PROT_WRITE) != 0)
         fatal("orphan gc: 14c big map_entry failed");
@@ -2310,7 +2312,7 @@ int main() {
       scan_count.store(0, std::memory_order_relaxed);
       uint32_t ext_port = make_named(vm::kPage, "14e local ext");
       uint64_t ext_eid = 0, ext_va = ext_va_base;
-      ipc::kobject_of(ext_port, &ext_eid);
+      entry_of(ext_port, &ext_eid);
       check(memobj::map_entry(ext_eid, &ext_va, kExtSize, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
             "orphan gc: map_entry extends 1-page root backing to 32 MiB");
       struct stat ext_st {};
@@ -2338,7 +2340,7 @@ int main() {
       scan_count.store(0, std::memory_order_relaxed);
       uint32_t mext_port = make_named(vm::kPage, "14e mapped ext");
       uint64_t mext_eid = 0, mext_va = ext_va_base;
-      ipc::kobject_of(mext_port, &mext_eid);
+      entry_of(mext_port, &mext_eid);
       if (memobj::map_entry(mext_eid, &mext_va, kExtMappedSize, 0, 0, 0, false, PROT_READ | PROT_WRITE) != 0)
         fatal("orphan gc: 14e mapped extended map_entry failed");
       ipc::port_deallocate(mext_port);
@@ -2354,7 +2356,7 @@ int main() {
       scan_count.store(0, std::memory_order_relaxed);
       uint32_t rext_port = make_named(vm::kPage, "14e remote ext");
       uint64_t rext_eid = 0, rem_va = 0;
-      ipc::kobject_of(rext_port, &rext_eid);
+      entry_of(rext_port, &rext_eid);
       check(memobj::map_entry_remote(1, rext_eid, &rem_va, vm::kPage, 0, 0, kExtSize - vm::kPage, false,
                                      PROT_READ | PROT_WRITE) == 0 && rem_va != 0,
             "orphan gc: map_entry_remote extends 1-page root backing to 32 MiB");
@@ -2380,7 +2382,7 @@ int main() {
       // Byte threshold: drop a live unmapped 64 MiB entry during scan #1.
       uint32_t mid_port = make_named(64ull << 20, "14f mid 64M");
       uint64_t mid_eid = 0;
-      ipc::kobject_of(mid_port, &mid_eid);
+      entry_of(mid_port, &mid_eid);
       struct stat mid_before {};
       if (!stat_entry(mid_eid, &mid_before)) fatal("orphan gc: 14f stat mid_path failed");
       ipc::port_deallocate(make_named(32ull << 20, "14f byte kick"));
@@ -2508,7 +2510,7 @@ int main() {
       for (int iter = 0; iter < 16 && ok; ++iter) {
         uint32_t port = make_named(vm::kPage, "14h grow");
         uint64_t eid = 0;
-        ipc::kobject_of(port, &eid);
+        entry_of(port, &eid);
         std::atomic<int> ready{0};
         std::atomic<bool> go{false};
         GrowArg args[4] = {
@@ -2569,7 +2571,7 @@ int main() {
       memobj::dead_counters(&de0, &db0);
       check(de0 == 0 && db0 == 0, "orphan gc: 14i starts from zero dead counters");
       uint64_t eid = 0, sva = 0x540000000ull;
-      ipc::kobject_of(port, &eid);
+      entry_of(port, &eid);
       if (memobj::map_entry(eid, &sva, kStressBase, 0, 0, 0, false, PROT_READ | PROT_WRITE) != 0)
         fatal("orphan gc: 14i map_entry failed");
       ipc::port_deallocate(port);
