@@ -367,7 +367,13 @@ void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&
 
 namespace ipc {
 uint64_t io_interest_create(uint32_t, uint64_t) { abort(); }
-uint64_t io_matching_create(uint32_t, uint32_t) { abort(); }
+uint64_t io_matching_create(uint32_t) { abort(); }
+uint32_t io_iterator_port(uint64_t* key) {
+  static std::atomic<uint32_t> next{1};
+  *key = next.fetch_add(1);
+  return 0x4000 + static_cast<uint32_t>(*key);
+}
+bool io_iterator_alive(uint64_t) { return true; }
 bool io_interest_alive(uint64_t) { abort(); }
 bool io_interest_notify(uint64_t, uint32_t, const void*, uint32_t) { abort(); }
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
@@ -933,6 +939,16 @@ static void test_gpu_methods() {
   auto check = [](const char* label, const mig::ReplySpec& reply, const std::string& want) {
     expect(label, !reply.ret && std::string(reply.payload.begin(), reply.payload.end()) == want, 1);
   };
+  {
+    const std::string short_body(4, 0);
+    expect("short GPU request rejected", ask(2865, static_cast<uint32_t>(conn), short_body,
+           nullptr, mig::Kobj::kIoConnect), static_cast<int32_t>(0xe00002c2));
+    std::string counts;
+    put32(counts, 0);
+    put32(counts, UINT32_MAX);
+    expect("scalar count must fit the request", ask(2865, static_cast<uint32_t>(conn), counts,
+           nullptr, mig::Kobj::kIoConnect), static_cast<int32_t>(0xe00002c2));
+  }
   check("no GPU scalars", call_method(conn, 0, {}, nullptr, 0, 0), std::string(16, 0));
   std::vector<uint64_t> words(16);
   words.front() = 0x123456789abcdef0ull;
@@ -952,6 +968,10 @@ static void test_gpu_methods() {
     check("async GPU reply out of line",
           call_method(conn, 0, {}, nullptr, 0, 0, 0, reinterpret_cast<uint64_t>(dst), 4, true), ool);
     expect("only the GPU result is written", memcmp(dst, "\1\2\3\4", 4), 0);
+    expect("protect GPU output", mprotect(dst, 4, PROT_READ), 0);
+    expect("read-only GPU output rejected",
+           call_method(conn, 0, {}, nullptr, 0, 0, 0, reinterpret_cast<uint64_t>(dst), 4, true).ret,
+           static_cast<int32_t>(0xe00002c2));
     munmap(dst, 4);
   }
   words.push_back(1);

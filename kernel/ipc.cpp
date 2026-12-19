@@ -2849,6 +2849,22 @@ static uint32_t io_object_id(uint64_t node) {
   return id;
 }
 
+uint32_t io_iterator_port(uint64_t* key) {
+  IpcHold h;
+  const uint32_t id = alloc_port(Kind::kKobj);
+  Port& p = g->ports[id];
+  p.kobj = mig::Kobj::kIoIterator;
+  *key = p.kobj_data = port_key(id);
+  p.srights = 1;
+  return insert(id, R_SEND);
+}
+
+bool io_iterator_alive(uint64_t key) {
+  IpcHold h;
+  const uint32_t id = port_for_key(key);
+  return id && g->ports[id].kobj == mig::Kobj::kIoIterator;
+}
+
 uint32_t io_object_port(uint64_t node) {
   IpcHold h;
   return insert(io_object_id(node), R_SEND);
@@ -3999,7 +4015,7 @@ static uint64_t io_notifier_create(uint32_t wake_port, mig::Kobj kind, uint64_t 
   if (kind == mig::Kobj::kIoInterest) {
     notifier.interest_service = io_object_id(data);
   } else {
-    notifier.kobj_data = data;
+    notifier.kobj_data = port_key(id);  // matching iterator
   }
   notifier.srights = 1;
   return port_key(id);
@@ -4009,8 +4025,8 @@ uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node) {
   return io_notifier_create(wake_port, mig::Kobj::kIoInterest, service_node);
 }
 
-uint64_t io_matching_create(uint32_t wake_port, uint32_t iterator) {
-  return io_notifier_create(wake_port, mig::Kobj::kIoIterator, iterator);
+uint64_t io_matching_create(uint32_t wake_port) {
+  return io_notifier_create(wake_port, mig::Kobj::kIoIterator, 0);
 }
 
 void io_interest_cancel(uint64_t key) {

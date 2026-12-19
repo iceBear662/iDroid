@@ -1715,6 +1715,20 @@ int main(int argc, char** argv) {
   Received phys = roundtrip(port, 0, 64);  // MACH_MSG_PHYSICAL_COPY
   check(phys.deallocate == 0, "physical copy: receiver keeps it");
 
+  {
+    uint64_t key = 0, data = 0;
+    uint32_t name = ipc::io_iterator_port(&key);
+    check(name && key && ipc::io_iterator_alive(key) &&
+              ipc::kobject_of(name, &data) == mig::Kobj::kIoIterator && data == key,
+          "iterator lookup carries its full generation");
+    ipc::port_deallocate(name);
+    uint64_t replacement = 0;
+    name = ipc::io_iterator_port(&replacement);
+    check(!ipc::io_iterator_alive(key) && replacement != key && ipc::io_iterator_alive(replacement),
+          "retired iterator cannot alias its replacement");
+    ipc::port_deallocate(name);
+  }
+
   // A registry entry's port: one, whoever looks it up, until its last reference goes.
   {
     uint32_t a = ipc::io_object_port(7), b = ipc::io_object_port(7), c = ipc::io_object_port(8);

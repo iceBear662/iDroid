@@ -1817,7 +1817,8 @@ struct Iterator {
 
   explicit Iterator(std::vector<uint64_t> objects) : items(std::move(objects)) {}
 };
-ObjectList<Iterator> g_iters;
+std::map<uint64_t, Iterator> g_iters;
+std::deque<uint64_t> g_iter_scan;
 // backboardd registers for first match, then for general interest on each
 // service. Delivery races both iterator creation and IOIteratorNext.
 std::mutex g_iter_lock;
@@ -1827,7 +1828,6 @@ struct NotificationHeader {
 };
 struct Matching {
   uint64_t notifier;
-  size_t iterator;
   NotificationHeader header;
   Value filter;
 };
@@ -1839,11 +1839,44 @@ struct Interest {
 std::vector<Matching> g_matching;
 std::vector<Interest> g_interest;
 
+// All iterator accesses hold g_iter_lock. Use the port generation even
+// when the last right was moved to another process. Probe at most two
+// existing keys per creation, without a callback under the IPC lock.
+void collect_iterators_locked() {
+  const size_t count = std::min<size_t>(2, g_iter_scan.size());
+  for (size_t i = 0; i < count; ++i) {
+    const auto key = g_iter_scan.front();
+    g_iter_scan.pop_front();
+    if (ipc::io_iterator_alive(key)) {
+      g_iter_scan.push_back(key);
+      continue;
+    }
+    auto it = g_iters.find(key);
+    if (it == g_iters.end()) continue;
+    if (it->second.live)
+      std::erase_if(g_matching, [key](const Matching& m) { return m.notifier == key; });
+    g_iters.erase(it);
+  }
+}
+
+uint32_t publish_iterator_locked(std::vector<uint64_t> objects, uint64_t notifier = 0) {
+  collect_iterators_locked();
+  uint64_t key = notifier;
+  const uint32_t port = notifier ? 0 : ipc::io_iterator_port(&key);
+  if (key) {
+    g_iters.try_emplace(key, std::move(objects)).first->second.live = notifier != 0;
+    g_iter_scan.push_back(key);
+  }
+  return port;
+}
+
 // The panel thread publishes to its process's IOHID event system. Evaluate
 // termination filters before clearing the departing device's properties.
 void service_changed(int node, bool attached) {
   std::erase_if(g_matching, [&](Matching& m) {
-    Iterator& it = *g_iters.at(m.iterator);
+    auto found = g_iters.find(m.notifier);
+    if (found == g_iters.end()) return true;
+    Iterator& it = found->second;
     if (!ipc::io_interest_alive(m.notifier)) {
       it = Iterator({});
       return true;
@@ -1911,31 +1944,36 @@ uint32_t iterator_port(const std::vector<int>& nodes) {
   std::vector<uint64_t> objects;
   objects.reserve(nodes.size());
   for (int node : nodes) objects.push_back(object_data(node));
-  return ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(objects)));
+  std::lock_guard<std::mutex> hold(g_iter_lock);
+  return publish_iterator_locked(std::move(objects));
 }
 
 // ---- request reading ----------------------------------------------------------------------
 
 class Reader {
  public:
-  explicit Reader(const Request& rq) : p_(rq.data), end_(rq.data + rq.data_size) {}
-  uint32_t u32() { uint32_t v; memcpy(&v, p_, 4); p_ += 4; return v; }
-  uint64_t u64() { uint64_t v; memcpy(&v, p_, 8); p_ += 8; return v; }
-  std::string cstr() {  // c_string[*:N]: offset, count, bytes (count includes the NUL)
-    u32();
-    uint32_t n = u32();
-    std::string s(reinterpret_cast<const char*>(p_), n);
-    p_ += (n + 3) & ~3u;
+  explicit Reader(const Request& rq) : p_(rq.data ? rq.data : &empty_),
+                                       end_(p_ + (rq.data ? rq.data_size : 0)) {}
+  bool ok() const { return valid_; }
+  bool fits(uint64_t n) const { return valid_ && n <= static_cast<uint64_t>(end_ - p_); }
+  uint32_t u32() { return number<uint32_t>(); }
+  uint64_t u64() { return number<uint64_t>(); }
+  std::string cstr() {
+    u32();  // offset
+    auto s = inband();
     while (!s.empty() && s.back() == 0) s.pop_back();
     return s;
   }
   std::string inband() {
-    uint32_t n = u32();
+    const uint32_t n = u32();
+    const uint64_t padded = (uint64_t{n} + 3) & ~uint64_t{3};
+    if (!fits(padded)) { valid_ = false; return {}; }
     std::string s(reinterpret_cast<const char*>(p_), n);
-    p_ += (n + 3) & ~3u;
+    p_ += padded;
     return s;
   }
   void scalars(std::span<uint64_t> values) {
+    if (!fits(values.size_bytes())) { valid_ = false; return; }
     if (!values.empty()) memcpy(values.data(), p_, values.size_bytes());
     p_ += values.size_bytes();
   }
@@ -1962,6 +2000,15 @@ class Reader {
   }
 
  private:
+  template <typename T> T number() {
+    if (!fits(sizeof(T))) { valid_ = false; return 0; }
+    T v;
+    memcpy(&v, p_, sizeof v);
+    p_ += sizeof v;
+    return v;
+  }
+  static constexpr uint8_t empty_ = 0;
+  bool valid_ = true;
   const uint8_t* p_;
   const uint8_t* end_;
 };
@@ -2912,7 +2959,10 @@ void update_cursor_layer(const std::string& inband, uint32_t sid) {
 }
 
 void reset_after_fork() {
-  g_iters.reset_after_fork();
+  // A parent thread may have been mutating a container at fork. The
+  // child inherits no iterator rights and must not walk those nodes.
+  new (&g_iters) std::map<uint64_t, Iterator>();
+  new (&g_iter_scan) std::deque<uint64_t>();
   g_conns.reset_after_fork();
   // A child has none of its parent's connections (its ports are not the child's): what it
   // would send to a package's daemon would mix with the parent's.
@@ -2929,8 +2979,8 @@ void reset_after_fork() {
   // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
   new (&g_swaps_lock) std::mutex();
   new (&g_iter_lock) std::mutex();
-  g_matching.clear();
-  g_interest.clear();
+  new (&g_matching) std::vector<Matching>();
+  new (&g_interest) std::vector<Interest>();
   new (&g_swaps_changed) std::condition_variable();
   // (Left, not cleared: the references their layers hold are the parent's to give back.)
   new (&g_swaps) std::deque<Swap>();
@@ -4618,7 +4668,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   const uint32_t object_generation = rq.kobj_data >> 32;
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
   Connection* const conn = kind == Kobj::kIoConnect ? g_conns.at(rq.kobj_data) : nullptr;
-  Iterator* const iter = kind == Kobj::kIoIterator ? g_iters.at(rq.kobj_data) : nullptr;
   auto need_node = [&]() {
     if (node < 0) { out.ret = kIOReturnBadArgument; return false; }
     return true;
@@ -4638,11 +4687,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2801: {  // io_object_conforms_to
       std::string cls = rd.cstr();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       out.u32(node >= 0 && conforms(g_nodes[node], cls) ? 1 : 0);
       return true;
     }
     case 2860: {  // io_object_get_superclass(main, obj_name)
       std::string cls = rd.cstr();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       std::string sup;
       for (const auto& nd : g_nodes)
         for (size_t k = 0; k + 1 < nd.chain.size(); ++k)
@@ -4654,8 +4705,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2802: {  // io_iterator_next
       std::lock_guard<std::mutex> hold(g_iter_lock);
       uint32_t port = 0;
-      if (iter) {
-        Iterator& it = *iter;
+      auto found = g_iters.find(rq.kobj_data);
+      if (kind == Kobj::kIoIterator && found != g_iters.end()) {
+        Iterator& it = found->second;
         if (it.pos < it.items.size()) port = ipc::io_object_port(it.items[it.pos++]);
         else if (it.live) {
           it.items.clear();
@@ -4667,7 +4719,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2803: {  // io_iterator_reset
       std::lock_guard<std::mutex> hold(g_iter_lock);
-      if (iter) iter->pos = 0;
+      auto found = g_iters.find(rq.kobj_data);
+      if (kind == Kobj::kIoIterator && found != g_iters.end()) found->second.pos = 0;
       return true;
     }
     case 2834:  // io_iterator_is_valid
@@ -4676,6 +4729,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2844: case 2882: {  // io_service_match_property_table(_bin): does this entry match?
       if (!need_node()) return true;
       std::string ms = rq.id == 2844 ? rd.cstr() : rd.inband();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       Value m;
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
       out.u32(current_input(g_nodes[node], object_generation) && matches(node, m) ? 1 : 0);
@@ -4684,17 +4738,23 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2873: case 2804: case 2880: case 2881: {
       // get_matching_service(s): XML c_string (2873/2804) or binary inband (2880/2881)
       std::string ms = (rq.id == 2873 || rq.id == 2804) ? rd.cstr() : rd.inband();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       Value m;
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
       std::vector<uint64_t> found = match_all(m);
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
       if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(found.empty() ? 0 : ipc::io_object_port(found[0]));
-      else out.ports.push_back(ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(found))));
+      else {
+        std::lock_guard<std::mutex> hold(g_iter_lock);
+        out.ports.push_back(publish_iterator_locked(std::move(found)));
+      }
       return true;
     }
     case 2883: case 2884: case 2849: case 2868: {  // io_service_add_notification(_bin, _64)
       std::string type = rd.cstr();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       std::string ms = (rq.id == 2849 || rq.id == 2868) ? rd.cstr() : rd.inband();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       Value m;
       NotificationHeader header{};
       if (type == "IOServiceFirstPublish" || type == "IOServicePublish") header.type = 100;
@@ -4708,19 +4768,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::vector<uint64_t> found;
       if (header.type != 102) found = match_all(m);
       ILOG(kMissing, "IOKit notification %s %s -> %zu", type.c_str(), describe(m).c_str(), found.size());
-      size_t index = g_iters.add(std::move(found));
       const Value* provider = m.get("IOProviderClass");
       int hid = g_keyboards[0].node >= 0 ? g_keyboards[0].node :
                 g_mice[0].node >= 0 ? g_mice[0].node : g_gamepads[0].node;
       if (hid >= 0 && (!provider || conforms(g_nodes[hid], provider->s)) &&
           rq.nports == 1 && rd.references(header.refs, rq.id == 2884 || rq.id == 2868)) {
-        out.reply_notifier = ipc::io_matching_create(rq.ports[0], index);
-        if (out.reply_notifier) {
-          g_iters.at(index)->live = true;
-          g_matching.push_back({out.reply_notifier, index, header, std::move(m)});
-        }
+        out.reply_notifier = ipc::io_matching_create(rq.ports[0]);
+        if (out.reply_notifier)
+          g_matching.push_back({out.reply_notifier, header, std::move(m)});
       }
-      out.ports.push_back(out.reply_notifier ? 0 : ipc::kobject_port(Kobj::kIoIterator, index));
+      out.ports.push_back(publish_iterator_locked(std::move(found), out.reply_notifier));
       return true;
     }
     case 2850: case 2869: {  // io_service_add_interest_notification(_64)(type, wake_port, reference)
@@ -4761,6 +4818,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2809: {  // io_registry_entry_from_path
       std::string p = rd.cstr();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       int i = from_path(p);
       ILOG(kMissing, "IOKit path %s -> %d", p.c_str(), i);
       out.ports.push_back(object_port(i));
@@ -4771,6 +4829,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     case 2887: {  // io_device_tree_entry_exists_with_name
       std::string nm = rd.cstr();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       bool any = false;
       for (const auto& nd : g_nodes)
         if ((nd.planes & 2) && nd.name == nm) any = true;
@@ -4786,6 +4845,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2854: {  // io_registry_entry_get_location_in_plane(plane): position among siblings
       if (!need_node()) return true;
       std::string plane = rd.cstr();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       int parent = g_nodes[node].parent;
       if (parent < 0) { out.ret = kIOReturnNotFound; return true; }
       std::vector<int> sib = children_in(parent, plane_bit(plane));
@@ -4799,11 +4859,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2826: {  // io_registry_entry_get_path(plane)
       if (!need_node()) return true;
       std::string p = path_of(node, rd.cstr());
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       out.cstr(p.c_str(), p.size() + 1);
       return true;
     }
     case 2829: {  // io_registry_entry_in_plane
       std::string plane = rd.cstr();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       out.u32(node >= 0 && (g_nodes[node].planes & plane_bit(plane)) ? 1 : 0);
       return true;
     }
@@ -4813,12 +4875,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2813: case 2814: case 2833: case 2806: {
       // child / parent iterator (plane), create_iterator(plane, options), registry_create_iterator
       std::string plane = rd.cstr();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       int bit = plane_bit(plane);
       std::vector<int> items;
       if (rq.id == 2813 && node >= 0) items = children_in(node, bit);
       if (rq.id == 2814 && node >= 0 && g_nodes[node].parent >= 0) items.push_back(g_nodes[node].parent);
       if (rq.id == 2833 || rq.id == 2806) {
         uint32_t options = rd.u32();
+        if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
         int start = rq.id == 2806 ? (bit == 2 ? g_dt_root : 0) : node;
         if (start >= 0) {
           std::vector<int> stack = children_in(start, bit);
@@ -4837,7 +4901,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2812: {  // io_registry_entry_get_property_bytes(name, dataCnt)
       if (!need_node()) return true;
       std::string nm = rd.cstr();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       uint32_t cap = rd.u32();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       Value snapshot;
       const Value* v = node_properties(node, snapshot, &object_generation).get(nm.c_str());
       if (!v) { out.ret = kIOReturnNoResources; return true; }
@@ -4856,10 +4922,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint32_t options = 0;
       if (rq.id == 2805) {
         nm = rd.cstr();
+        if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       } else {
         plane = rd.cstr();
+        if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
         nm = rd.cstr();
+        if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
         options = rd.u32();
+        if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       }
       Value snapshot;
       const Value* v = node_properties(node, snapshot, &object_generation).get(nm.c_str());
@@ -4903,8 +4973,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (rq.id == 2889) {
         uint64_t buf = rd.u64(), bufsize = rd.u64();
+        if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
         if (buf && bufsize >= bytes.size()) {
-          memcpy(reinterpret_cast<void*>(buf), bytes.data(), bytes.size());
+          if (bytes.size() && !trap::copy_out(buf, bytes.data(), bytes.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
           ool_reply(out, {});
           out.u64(bytes.size());
           out.u32(0);
@@ -4935,8 +5009,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (rq.id == 2888) {
         uint64_t buf = rd.u64(), bufsize = rd.u64();
+        if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
         if (buf && bufsize >= bytes.size()) {
-          memcpy(reinterpret_cast<void*>(buf), bytes.data(), bytes.size());
+          if (bytes.size() && !trap::copy_out(buf, bytes.data(), bytes.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
           ool_reply(out, {});
           out.u64(bytes.size());
           out.u32(0);
@@ -4959,6 +5037,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       Connection& c = *conn;
       const Node& n = g_nodes[c.node];
       uint32_t mtype = rd.u32();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       if (c.type == kHidFastPathClientType) {
         if (mtype != 0) { out.ret = kIOReturnUnsupported; return true; }
         if (!c.fast_path) {
@@ -5130,6 +5209,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2862: {  // io_service_open_extended(owningTask, connect_type, ndr, properties)
       if (!need_node()) return true;
       uint32_t type = rd.u32();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       ILOG(kMissing, "IOServiceOpen %s type %u", g_nodes[node].cls.c_str(), type);
       if (conforms(g_nodes[node], gpu::kServiceClass) && type == gpu::kEventClient) {
         // A shared event's port: no connection of this process's, an object every process
@@ -5140,9 +5220,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u32(0);  // result
         return true;
       }
-      if (conforms(g_nodes[node], gpu::kServiceClass)) {
-        if (int32_t r = gpu::open(type)) { out.ret = r; return true; }
-      }
       uint32_t generation = rq.kobj_data >> 32;
       if (!current_input(g_nodes[node], generation)) {
         out.ret = kIOReturnNoDevice;
@@ -5152,6 +5229,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
+      // Reject unsupported clients before asking a daemon to open a socket,
+      // starting GPU work or publishing a permanent connection record.
+      const bool hid_client = conforms(g_nodes[node], "IOHIDEventService");
+      if (hid_client && type == kHidFastPathClientType) {
+        const MotionSensor* m = motion_sensor_of(node);
+        if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
+      } else if (hid_client && type != kHidEventServiceClientType) {
+        out.ret = kIOReturnUnsupported;
+        return true;
+      }
+      const bool gpu_client = conforms(g_nodes[node], gpu::kServiceClass);
+      if (gpu_client) {
+        if (int32_t r = gpu::open(type)) { out.ret = r; return true; }
+      }
       int package_fd = -1;
       if (!g_nodes[node].socket.empty()) {
         // The daemon may refuse the client, and is asked before there is a connection.
@@ -5159,6 +5250,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         package_fd = iokit_package::open(g_nodes[node].socket.c_str(), g_nodes[node].cls,
                                          static_cast<uint32_t>(proc::self_pid()), type, &result);
         if (package_fd < 0) {
+          if (gpu_client) gpu::close(type);
           ILOG(kMissing, "IOServiceOpen %s: its package's daemon answers %#x", g_nodes[node].cls.c_str(), result);
           out.ret = result;
           return true;
@@ -5166,11 +5258,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       const uint64_t opened = g_conns.add(node, type, generation);
       g_conns.at(opened)->package_fd = package_fd;
-      if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
-        const MotionSensor* m = motion_sensor_of(node);
-        if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
-      } else if (conforms(g_nodes[node], "IOHIDEventService")) {
-        if (type != kHidEventServiceClientType) { out.ret = kIOReturnUnsupported; return true; }
+      if (hid_client && type != kHidFastPathClientType) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
         HidService* h = hid_service(node);
         if (h->usage_page == kUsagePageConsumer && g_button_reader != getpid()) {
@@ -5219,13 +5307,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (async) {
         // (wake_port, reference[*:8], ...): the completion would go to wake_port with
         // the reference; nothing here completes later, so both are dropped.
-        uint32_t nref = rd.u32();
-        for (uint32_t k = 0; k < nref && k < 8; ++k) rd.u64();
+        uint64_t refs[8];
+        if (!rd.references(refs, true)) { out.ret = kIOReturnBadArgument; return true; }
       }
       uint32_t selector = rd.u32();
       // GPU calls carry at most kScalars words on the link. Copy from the (possibly
       // unaligned) message as before, keeping larger calls on the ordinary path.
       const uint32_t input_count = rd.u32();
+      if (!rd.fits(uint64_t{input_count} * sizeof(uint64_t))) {
+        out.ret = kIOReturnBadArgument;
+        return true;
+      }
       uint64_t words[gpulink::kScalars];
       std::vector<uint64_t> scalars;
       const bool local = (event_port || gpu_client) && input_count <= gpulink::kScalars;
@@ -5233,11 +5325,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::span<uint64_t> inputs(local ? words : scalars.data(), input_count);
       rd.scalars(inputs);
       std::string inband = rd.inband();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       uint64_t ool_in = rd.u64(), ool_in_size = rd.u64();
       uint32_t inband_out = rd.u32(), scalar_out = rd.u32();
       // A struct output of more than 4096 bytes is written at ool_output, in the caller.
       uint64_t ool_addr = rd.u64();
       uint64_t ool_out = rd.u64();
+      if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       uint64_t ool_written = 0;
       auto method_reply = [&](const void* data, uint32_t size, std::span<const uint64_t> values) {
         out.method_output(data, size, values.data(), scalar_out, ool_written);
@@ -5286,7 +5380,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
         if (!redact_body) {
           char hex[400] = {};
-          uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;
+          uint32_t n = rq.body && rq.size > 24 ? std::min<uint32_t>(120, rq.size - 24) : 0;
           for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
           logf("  io_connect_method body(%u): %s", rq.size, hex);
         }
@@ -5312,7 +5406,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             out.ret = kIOReturnBadArgument;
             return true;
           }
-          memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
+          if (so.size() && !trap::copy_out(ool_addr, so.data(), so.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
           ool_written = so.size();
           inband_out = 0;
         } else {
@@ -5350,7 +5447,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             out.ret = kIOReturnBadArgument;
             return true;
           }
-          memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
+          if (so.size() && !trap::copy_out(ool_addr, so.data(), so.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
           ool_written = so.size();
           inband_out = 0;
         } else {
@@ -5771,7 +5871,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             oq.e.usage = 100 + cur_orient;
             if (ool_addr && ool_out) {
               if (ool_out < sizeof oq || !vm::range_in_guest(ool_addr, sizeof oq)) { out.ret = kIOReturnBadArgument; return true; }
-              memcpy(reinterpret_cast<void*>(ool_addr), &oq, sizeof oq);
+              if (!trap::copy_out(ool_addr, &oq, sizeof oq)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
               ool_written = sizeof oq;
               inband_out = 0;
             } else {
@@ -5807,7 +5910,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
             if (ool_addr && ool_out) {
               if (ool_out < sizeof q || !vm::range_in_guest(ool_addr, sizeof q)) { out.ret = kIOReturnBadArgument; return true; }
-              memcpy(reinterpret_cast<void*>(ool_addr), &q, sizeof q);
+              if (!trap::copy_out(ool_addr, &q, sizeof q)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
               ool_written = sizeof q;
               inband_out = 0;
             } else {
