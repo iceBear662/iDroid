@@ -40,6 +40,9 @@ Ledger ledger_of(uint64_t index);
 
 // A port naming entry `index` is gone (its last send right was released).
 void port_gone(uint64_t index);
+// Current zero-port orphan counters and backing file length (for host tests).
+void dead_counters(int32_t* entries, int64_t* bytes);
+uint64_t backing_file_size(uint64_t index);
 
 // cur_prot of map_entry and map_entry_remote: 0 is the helper's default (read locally, read
 // and write remotely) unless kExactProt is set with it; with it, the low bits are the
