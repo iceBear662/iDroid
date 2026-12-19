@@ -287,12 +287,12 @@ int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out =
 // A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
 // ENAMETOOLONG where it does not end within MAXPATHLEN (1024). `out` holds that many bytes.
 constexpr size_t kDarwinPathMax = 1024;
-int copy_in_path(uint64_t p, char* out) {
+int copy_in_path(uint64_t p, char* out, size_t cap = kDarwinPathMax) {
   size_t len = 0;
-  while (len < kDarwinPathMax) {
+  while (len < cap) {
     // Up to the end of a page at a time (4 KiB: no host page is smaller), so that a string
     // which ends before an unmapped page is read whole.
-    size_t n = std::min<size_t>(kDarwinPathMax - len, 4096 - ((p + len) & 4095));
+    size_t n = std::min<size_t>(cap - len, 4096 - ((p + len) & 4095));
     if (!copy_in(out + len, p + len, n)) return d::EFAULT_;
     if (memchr(out + len, 0, n)) return 0;
     len += n;
@@ -900,12 +900,20 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   return Sys::ok();
 }
 
-int xattr_name(const char* darwin_name, char* out, size_t cap) {
-  const size_t nlen = strlen(darwin_name);
-  if (5 + nlen >= cap) return d::ENAMETOOLONG_;
+int xattr_name(uint64_t addr, char* out, size_t cap) {
   memcpy(out, "user.", 5);
-  memcpy(out + 5, darwin_name, nlen + 1);
-  return 0;
+  if (int e = copy_in_path(addr, out + 5, cap - 5)) return e;
+  return out[5] ? 0 : d::EINVAL_;
+}
+
+// A restricted lookup must never silently degrade to an unrestricted one.
+// Match listxattr for all path-based operations, including the final syscall.
+int xattr_path(uint64_t addr, uint64_t options, char* guest, char* hp, bool& follow) {
+  if (options & 0x80) return d::ENOTSUP_;  // RESOLVE_BENEATH requires a rooted walk
+  bool no_links = (options & 0x40) != 0;
+  follow = !no_links && !(options & 1);
+  if (int e = copy_in_path(addr, guest)) return e;
+  return path::resolve(guest, follow, hp, nullptr, nullptr, no_links);
 }
 
 // ---- setattrlist ------------------------------------------------------------------------
@@ -2635,6 +2643,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       *out = host(ftruncate(static_cast<int>(a[0]), static_cast<off_t>(a[1])));
       return true;
+    case B_fdatasync: {
+      threads::BlockingGuard bg;
+      *out = host(fdatasync(static_cast<int>(a[0])));
+      return true;
+    }
     // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
     // installs from stalling on host block-device flushes during boot.
     // A descriptor that is no file's (a pipe, a socket) has nothing to write out: EINVAL.
@@ -3077,13 +3090,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_getxattr: case B_fgetxattr: {
       // (path|fd, name, value, size, position, options)
       char nm[256];
-      if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      if ((e = xattr_name(a[1], nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       ssize_t r;
       if (n == B_fgetxattr) r = fgetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3]);
       else {
-        if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
+        bool follow;
+        if ((e = xattr_path(a[0], a[5], gpath, hp, follow))) { *out = Sys::fail(e); return true; }
         if (sandbox::host_path_denied(hp, false)) { *out = Sys::fail(d::EPERM_); return true; }
-        r = (a[5] & 1) ? lgetxattr(hp, nm, gp<void>(a[2]), a[3]) : getxattr(hp, nm, gp<void>(a[2]), a[3]);
+        r = !follow ? lgetxattr(hp, nm, gp<void>(a[2]), a[3]) : getxattr(hp, nm, gp<void>(a[2]), a[3]);
       }
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = host(r);
@@ -3091,7 +3105,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_setxattr: case B_fsetxattr: {
       char nm[256];
-      if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      if ((e = xattr_name(a[1], nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       // Darwin sys/xattr.h: CREATE and REPLACE are 2 and 4. Let the
       // host check existence in the same operation that writes the value.
       if ((a[5] & 6) == 6) { *out = Sys::fail(d::EINVAL_); return true; }
@@ -3101,10 +3115,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if (d::is_read_only_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
         r = fsetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], flags);
       } else {
-        if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
+        bool follow;
+        if ((e = xattr_path(a[0], a[5], gpath, hp, follow))) { *out = Sys::fail(e); return true; }
         if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
         if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-        r = (a[5] & 1) ? lsetxattr(hp, nm, gp<void>(a[2]), a[3], flags)
+        r = !follow ? lsetxattr(hp, nm, gp<void>(a[2]), a[3], flags)
                        : setxattr(hp, nm, gp<void>(a[2]), a[3], flags);
       }
       if (r < 0 && errno == ENODATA) *out = Sys::fail(d::ENOATTR_);
@@ -3114,31 +3129,26 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_removexattr: case B_fremovexattr: {
       char nm[256];
-      if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
+      if ((e = xattr_name(a[1], nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       int r;
       if (n == B_fremovexattr) {
         if (d::is_read_only_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
         r = fremovexattr(static_cast<int>(a[0]), nm);
       } else {
         // (path, name, options): XATTR_NOFOLLOW 0x1 asks for the link itself.
-        if ((e = path::resolve(gstr(a[0]), !(a[2] & 1), hp))) { *out = Sys::fail(e); return true; }
+        bool follow;
+        if ((e = xattr_path(a[0], a[2], gpath, hp, follow))) { *out = Sys::fail(e); return true; }
         if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
         if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-        r = (a[2] & 1) ? lremovexattr(hp, nm) : removexattr(hp, nm);
+        r = !follow ? lremovexattr(hp, nm) : removexattr(hp, nm);
       }
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
       *out = host(r);
       return true;
     }
     case B_listxattr: case B_flistxattr: {
-      // Darwin sys/xattr.h: XATTR_NOFOLLOW, XATTR_NOFOLLOW_ANY and
-      // XATTR_RESOLVE_BENEATH. As for getattrlist, don't weaken a restricted lookup.
-      bool no_links = a[3] & 0x40;
-      bool follow = !no_links && !(a[3] & 1);
-      if (n == B_listxattr && (a[3] & 0x80)) { *out = Sys::fail(d::ENOTSUP_); return true; }
-      if (n == B_listxattr &&
-          ((e = copy_in_path(a[0], gpath)) ||
-           (e = path::resolve(gpath, follow, hp, nullptr, nullptr, no_links)))) {
+      bool follow = true;
+      if (n == B_listxattr && (e = xattr_path(a[0], a[3], gpath, hp, follow))) {
         *out = Sys::fail(e);
         return true;
       }

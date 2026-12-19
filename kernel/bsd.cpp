@@ -2751,6 +2751,8 @@ static bool takes_fd(int n) {
     case B_dup: case B_dup2: case B_dup3: case B_fileport_makeport:
     case B_getsockname: case B_getpeername: case B_getsockopt: case B_setsockopt:
     case B_bind: case B_listen: case B_connect: case B_connect_nocancel:
+    case B_fdatasync: case B_fsync: case B_fsync_nocancel:
+    case B_fgetxattr: case B_fsetxattr: case B_flistxattr: case B_fremovexattr:
     case B_accept: case B_accept_nocancel: case B_flock:
     case B_fstat: case B_fstat64: case B_fstat_extended: case B_fstat64_extended:
     case B_close: case B_close_nocancel: case B_guarded_close_np:
@@ -3454,7 +3456,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_minherit: return Sys::ok();
     case B_mlock: case B_munlock: return Sys::ok();
-    case B_msync: return host(msync(reinterpret_cast<void*>(a[0]), a[1], MS_SYNC));
+    case B_msync: case B_msync_nocancel: {
+      uint32_t options = static_cast<uint32_t>(a[2]);
+      if ((options & 0x11) == 0x11 || (a[0] & (vm::kPage - 1))) return Sys::fail(d::EINVAL_);
+      if (a[1] && !vm::range_in_guest(a[0], a[1])) return Sys::fail(d::ENOMEM_);
+      // Darwin MS_SYNC is 0x10. Never pass the guest mask straight to Linux.
+      // Retain the existing conservative flush for unsupported page hints.
+      int flags = (options & 1) ? MS_ASYNC : MS_SYNC;
+      if (options & 2) flags |= MS_INVALIDATE;
+      threads::BlockingGuard bg((flags & MS_SYNC) != 0);
+      return host(msync(reinterpret_cast<void*>(a[0]), a[1], flags));
+    }
 
     case B_getpid: return Sys::ok(static_cast<uint64_t>(proc::self_pid()));
     case B_getppid: return proc::getppid();
@@ -3683,26 +3695,24 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           const bool is_read = strncmp(op, "file-read", 9) == 0;
           const bool is_write = strncmp(op, "file-write", 10) == 0;
           if (is_read || is_write) {
-            uint64_t extra[2] = {};
-            if (copy_in(extra, a[2] + sizeof args, sizeof extra) &&
-                (extra[0] & 0xffu) == 1 /*SANDBOX_FILTER_PATH*/ && extra[1]) {
-              char gpth[sandbox::kMaxSubjectLen];
-              if (copy_in_str(extra[1], gpth, sizeof gpth) == 0 && gpth[0]) {
-                char hp[path::kMax], canon[path::kMax];
-                const char* target = gpth;
-                if (path::resolve(gpth, true, hp, canon) == 0 && canon[0] == '/') target = canon;
-                switch (sandbox::check_path_for_pid(target_pid, target, is_write)) {
-                  case sandbox::CheckResult::kAllow:
-                    result = 0;
-                    break;
-                  case sandbox::CheckResult::kDeny:
-                    result = 1;
-                    break;
-                  case sandbox::CheckResult::kNoSuchProcess:
-                    return Sys::fail(d::ESRCH_);
-                  case sandbox::CheckResult::kUnsupported:
-                    return Sys::fail(d::ENOTSUP_);
-                }
+            // Only PATH has a path argument. Do not read a nonexistent
+            // vararg for unfiltered queries. Failed copies or failed path
+            // resolution must not be reported to the caller as permission.
+            uint64_t type = 0;
+            if (!copy_in(&type, a[2] + sizeof args, sizeof type)) return Sys::fail(d::EFAULT_);
+            if ((type & 0xffu) == 1) {
+              uint64_t ptr = 0;
+              if (!copy_in(&ptr, a[2] + sizeof args + sizeof type, sizeof ptr) || !ptr)
+                return Sys::fail(d::EFAULT_);
+              char gpth[sandbox::kMaxSubjectLen], hp[path::kMax], canon[path::kMax];
+              if (int e = copy_in_str(ptr, gpth, sizeof gpth)) return Sys::fail(e);
+              if (int e = path::resolve(gpth, true, hp, canon)) return Sys::fail(e);
+              if (canon[0] != '/') return Sys::fail(d::EINVAL_);
+              switch (sandbox::check_path_for_pid(target_pid, canon, is_write)) {
+                case sandbox::CheckResult::kAllow: break;
+                case sandbox::CheckResult::kDeny: result = 1; break;
+                case sandbox::CheckResult::kNoSuchProcess: return Sys::fail(d::ESRCH_);
+                case sandbox::CheckResult::kUnsupported: return Sys::fail(d::ENOTSUP_);
               }
             }
           }

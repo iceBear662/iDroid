@@ -60,6 +60,13 @@ uint32_t signal_posts(int32_t pid, int dsig) {
 static std::atomic<int> g_watched{-1};
 static std::atomic<uint32_t> g_sig_reads{0}, g_state_reads{0}, g_state_pids{0}, g_bad_pids{0};
 static std::atomic<uint32_t> g_execs{0};
+static MemoryPressure test_pressure{80, false};
+static bool pressure_subscribed;
+MemoryPressure memory_pressure() { return test_pressure; }
+uint32_t watch_pressure(bool on) {
+  pressure_subscribed = on;
+  return pressure_note(test_pressure.level);
+}
 void set_signal_watched(bool on) { g_watched.store(on ? 1 : 0); }
 uint32_t watch_signal(int32_t dsig) {
   g_watched.store(1);

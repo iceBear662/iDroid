@@ -260,6 +260,13 @@ void unwatch_exit(ExitWatch*) {}
 bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*, ExitWatch**) { return false; }
 void post_signal(int32_t, int) {}
 uint32_t signal_posts(int32_t, int) { return 0; }
+static MemoryPressure test_pressure{80, false};
+static bool pressure_subscribed;
+MemoryPressure memory_pressure() { return test_pressure; }
+uint32_t watch_pressure(bool on) {
+  pressure_subscribed = on;
+  return pressure_note(test_pressure.level);
+}
 void set_signal_watched(bool) {}
 uint32_t watch_signal(int32_t) { return 0; }
 // The process watcher's batched reads and EVFILT_PROC subscriptions (it never runs here).

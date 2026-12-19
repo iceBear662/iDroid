@@ -72,6 +72,13 @@ void unwatch_exit(ExitWatch*) {}
 bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*, ExitWatch**) { return false; }
 void post_signal(int32_t, int) {}
 uint32_t signal_posts(int32_t, int) { return 0; }
+static MemoryPressure test_pressure{80, false};
+static bool pressure_subscribed;
+MemoryPressure memory_pressure() { return test_pressure; }
+uint32_t watch_pressure(bool on) {
+  pressure_subscribed = on;
+  return pressure_note(test_pressure.level);
+}
 void set_signal_watched(bool) {}
 uint32_t watch_signal(int32_t) { return 0; }
 // The process watcher's batched reads and EVFILT_PROC subscriptions (it never runs here).
@@ -317,6 +324,46 @@ void wait_active_len(int kq_slot, int want, int timeout_ms = 2000) {
     struct timespec ts = {0, 5000000};
     nanosleep(&ts, nullptr);
   }
+}
+
+void test_pressure_transitions() {
+  auto kr = kqueue_create();
+  check(!kr.err, "pressure queue");
+  int fd = static_cast<int>(kr.v0);
+  Event64 ev{};
+  auto change = [&](uint16_t flags, uint32_t mask) {
+    Event64 c{0, EVFILT_MEMORYSTATUS, flags, mask, 0, 0, {}};
+    check(kevent64_call(fd, &c, 1, nullptr, 0, 0) == 0, "pressure change");
+  };
+  auto level = [](int16_t value) {
+    KevHold h;
+    proc::test_pressure = {value, false};
+    proc_scan();
+  };
+  auto expect = [&](uint32_t mask) {
+    int n = kevent64_call(fd, nullptr, 0, &ev, 1, 0);
+    check(mask ? n == 1 && ev.filter == EVFILT_MEMORYSTATUS && ev.fflags == mask : n == 0,
+          "pressure delivery");
+  };
+  change(EV_ADD | EV_CLEAR, 7);
+  check(proc::pressure_subscribed, "pressure subscribed");
+  expect(0);
+  level(24); expect(2);
+  level(12); expect(0);
+  level(11); expect(4); expect(0);
+  level(25); expect(1);
+  change(EV_ADD, 2);
+  level(20); level(30); expect(0);
+  change(EV_DISABLE, 0);
+  level(20); expect(0);
+  change(EV_ENABLE, 0); expect(2);
+  change(EV_DELETE, 0);
+  check(!proc::pressure_subscribed, "pressure unsubscribe");
+  change(EV_ADD, 7); expect(2);
+  fd_closed(fd);
+  close(fd);
+  check(!proc::pressure_subscribed, "pressure close");
+  level(80);
 }
 
 void test_large_sparse_and_truncation() {
@@ -958,6 +1005,7 @@ void test_reset_after_fork() {
 
 int main() {
   alarm(30);
+  idroid::kevent::test_pressure_transitions();
   idroid::kevent::test_large_sparse_and_truncation();
   idroid::kevent::test_flags_and_mutations();
   idroid::kevent::test_workq_and_workloop();

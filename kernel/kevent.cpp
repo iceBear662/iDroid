@@ -94,9 +94,9 @@ struct Knote {
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   proc::ExitWatch* exit_watch;
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
-  uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
+  uint32_t p_pending;         // process or pressure NOTE_* bits awaiting delivery
   int32_t p_status;           // its exit status
-  uint32_t sig_total;           // EVFILT_SIGNAL: its last delivered count of posted signals
+  uint32_t sig_total;           // signal count or last memory pressure note
   bool busy;                  // being produced (g_lock may be dropped meanwhile)
   bool dying;                 // being dropped (g_lock may be dropped meanwhile)
   bool defer_delete;          // a delete was answered EINPROGRESS (the owner acknowledges)
@@ -197,12 +197,13 @@ void untrack_edge_fd_locked(int fd) {
 // table is megabytes; a process has tens to hundreds of knotes.
 int g_knote_end;
 int g_free_knote_hint;
-// This process's EVFILT_PROC and EVFILT_SIGNAL knotes, in registration order (1-based
+// Process, signal and memory pressure knotes, in registration order (1-based
 // indices through Knote::pw_prev/pw_next, 0 = none), and how many are EVFILT_SIGNAL (g_lock
 // held). The process watcher walks only these on a process event, not every slot up to
 // g_knote_end, and reads nothing without them.
 uint16_t g_pw_head, g_pw_tail;
 int g_pw_signals;
+int g_pw_pressure;
 auto& g_kqs = g_t->kqs;
 int g_kq_end;
 // Open-addressed map from workloop id (wl_id != 0) to kq index + 1 (0 = empty, -1 = tombstone).
@@ -767,7 +768,7 @@ void attach_knote(int i, int kq) {
   g_kqs[kq].knote_head = static_cast<uint16_t>(i + 1);
 }
 
-// Lists EVFILT_PROC/EVFILT_SIGNAL knote i (registered, kev.filter set) for proc_scan.
+// Lists a process, signal or pressure knote i (registered, kev.filter set) for proc_scan.
 void pw_add(int i) {
   Knote& k = g_knotes[i];
   if (k.pw_listed) return;
@@ -778,6 +779,7 @@ void pw_add(int i) {
   else g_pw_head = static_cast<uint16_t>(i + 1);
   g_pw_tail = static_cast<uint16_t>(i + 1);
   if (k.kev.filter == EVFILT_SIGNAL) ++g_pw_signals;
+  if (k.kev.filter == EVFILT_MEMORYSTATUS) ++g_pw_pressure;
 }
 
 void pw_remove(int i) {
@@ -792,6 +794,10 @@ void pw_remove(int i) {
   k.pw_listed = false;
   if (k.kev.filter == EVFILT_SIGNAL) {
     --g_pw_signals;
+    return;
+  }
+  if (k.kev.filter == EVFILT_MEMORYSTATUS) {
+    if (--g_pw_pressure == 0) proc::watch_pressure(false);
     return;
   }
   // The last EVFILT_PROC knote of this process on its pid: the target's events stop waking
@@ -1005,7 +1011,21 @@ void sig_apply(int i, const uint32_t (&posts)[32]) {
   activate(i);
 }
 
-// Brings this process's EVFILT_PROC and EVFILT_SIGNAL knotes up to date after a process
+// Keep only the current pressure state. A recovery before delivery must
+// withdraw a stale warning even when NORMAL is outside the subscription.
+void pressure_apply(int i, uint32_t note) {
+  Knote& k = g_knotes[i];
+  if (k.sig_total == note) return;
+  k.sig_total = note;
+  k.p_pending = note & k.kev.fflags;
+  if (k.p_pending) activate(i);
+  else {
+    k.active = false;
+    active_list_remove(i);
+  }
+}
+
+// Brings process, signal and pressure knotes up to date after a process
 // event. It walks only those knotes (g_pw_head), not the whole knote table, and reads the
 // shared process table in one lock hold per batch of them (none without them), not one a
 // knote. Called with g_lock held; activate() does not drop it, so the indices stay valid.
@@ -1033,6 +1053,8 @@ void proc_scan() {
       st[n].watch = k.exit_watch;
       st[n].status = k.p_status;
       if (++n == kBatch) flush();
+    } else if (k.kev.filter == EVFILT_MEMORYSTATUS) {
+      pressure_apply(i, proc::pressure_note(proc::memorystatus_level()));
     } else if (k.kev.filter == EVFILT_SIGNAL) {
       if (!have_posts) {
         proc::signal_posts_all(proc::self_pid(), posts);
@@ -1305,6 +1327,14 @@ int apply(int kq, const Kev& c) {
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
         if (is_sock_connecting(static_cast<int>(c.ident))) epoll_arm(i);
         break;
+      case EVFILT_MEMORYSTATUS: {
+        pw_add(i);
+        uint32_t note = proc::watch_pressure(true);
+        watch_processes();
+        if (note == 1) k.sig_total = note;  // no unsolicited normal event
+        else pressure_apply(i, note);
+        break;
+      }
       case EVFILT_SIGNAL:
         // XNU (filt_sigattach): the ident is the signal number, EV_CLEAR is set by the kernel
         // and the registration's data is ignored. The count lives in the shared process entry
@@ -1386,6 +1416,18 @@ int apply(int kq, const Kev& c) {
         k.in_epoll = !k.active && epoll_events(k) != 0;
         update_epoll(static_cast<int>(c.ident));
       }
+    }
+    if (c.filter == EVFILT_MEMORYSTATUS) {
+      uint32_t added = c.fflags & ~k.kev.fflags;
+      k.kev.fflags = c.fflags;
+      k.p_pending &= c.fflags;
+      if (!k.p_pending) {
+        k.active = false;
+        active_list_remove(i);
+      }
+      uint32_t note = proc::pressure_note(proc::memorystatus_level());
+      if ((added & note) && note != 1) k.sig_total = 0;
+      pressure_apply(i, note);
     }
     if (c.filter == EVFILT_MACHPORT) {
       k.kev.fflags = c.fflags;
@@ -1587,6 +1629,11 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       }
       break;
     }
+    case EVFILT_MEMORYSTATUS:
+      out->fflags = k.p_pending;
+      k.p_pending = 0;
+      k.active = false;
+      break;
     case EVFILT_SIGNAL: {
       // XNU: the number of signals posted since the last delivery, then reset (EV_CLEAR). Read
       // here, not only from the note's pending count, so a signal posted meanwhile is not lost.
@@ -2364,6 +2411,8 @@ static void reset_queues(bool exec) {
   g_edge_fd_count = 0;
   g_pw_head = g_pw_tail = 0;
   g_pw_signals = 0;
+  if (exec && g_pw_pressure) proc::watch_pressure(false);
+  g_pw_pressure = 0;
   const pid_t pid = getpid();
   const bool forked = (pid != g_tables_pid);
   g_tables_pid = pid;

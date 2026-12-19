@@ -178,6 +178,7 @@ struct Proc {
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
   bool sigchld_posted;            // SIGCHLD for this child has been posted (once per child)
   uint32_t sig_posted[32];        // EVFILT_SIGNAL: signals posted to it, by number
+  bool pressure_watched;
   bool sig_watched;               // it has an EVFILT_SIGNAL watch (posts then wake it)
   bool killed;                    // sent SIGKILL: its parent's observer looks for it soon
   // Its process watcher (kevent's proc_main) sleeps on this word unless it is pid 1: bumped
@@ -1475,6 +1476,32 @@ MemoryPressure memory_pressure() {
   return g ? g->pressure.load() : MemoryPressure{80, false};
 }
 
+uint32_t watch_pressure(bool on) {
+  if (!g) return 1;
+  shm::Hold h(g->lock);
+  self().pressure_watched = on;
+  return pressure_note(g->pressure.load().level);
+}
+
+// No periodic per-process probe. Only transitions wake subscribed processes.
+// An incomplete sample keeps its last level and cannot trigger shedding.
+static void publish_pressure(MemoryPressure next) {
+  Wakes w;
+  {
+    shm::Hold h(g->lock);
+    auto prev = g->pressure.exchange(next);
+    if (pressure_note(prev.level) == pressure_note(next.level)) return;
+    bool any = false;
+    for (const auto& p : g->procs) {
+      if (!p.used || p.exited || !p.pressure_watched) continue;
+      w.add(p);
+      any = true;
+    }
+    if (any) w.bump();
+  }
+  w.send();
+}
+
 bool host_mem_available_bytes(uint64_t* out) {
   if (!out) return false;
   long avail_kb = 0, free_kb = 0;
@@ -1594,10 +1621,10 @@ ShedLevels shed_levels(long total_kb) {
   if (total_kb <= 0) return l;
   // Floors in bytes: with a MemTotal of 10 GB or more, 12% and 6% are already above them.
   constexpr long kOndemandFloorKb = 1200L * 1024, kSevereFloorKb = 600L * 1024;
-  l.ondemand_pct = std::max(l.ondemand_pct, (kOndemandFloorKb * 100 + total_kb - 1) / total_kb);
+  l.ondemand_pct = std::max(l.ondemand_pct, 1 + (kOndemandFloorKb * 100 - 1) / total_kb);
   // Kept under the interactive level, so a helper of the page in use goes after Share.appex.
   l.severe_pct = std::min(l.interactive_pct - 1,
-                          std::max(l.severe_pct, (kSevereFloorKb * 100 + total_kb - 1) / total_kb));
+                          std::max(l.severe_pct, 1 + (kSevereFloorKb * 100 - 1) / total_kb));
   return l;
 }
 
@@ -1618,8 +1645,9 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels) {
 
 int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
                 int early_appex) {
-  if (total_kb <= 0) return 0;
-  const long pct = avail_kb * 100 / total_kb;
+  const MemoryPressure sample = MemoryPressure{0, false}.sample(total_kb, avail_kb);
+  if (sample.incomplete) return 0;
+  const long pct = sample.level;
   const ShedLevels levels = shed_levels(total_kb);
   if (pct < levels.severe_pct) return 16;
   if (pct < levels.ondemand_pct) return 8;
@@ -1630,7 +1658,7 @@ int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free
   // batch would give chronod up to seven more extensions to restart.
   const long used = swap_total_kb > swap_free_kb && swap_free_kb >= 0
                         ? swap_total_kb - swap_free_kb : 0;
-  const int limit = used * 100 / total_kb >= 25 ? 16 : 32;
+  const int limit = static_cast<__int128>(used) * 100 / total_kb >= 25 ? 16 : 32;
   return std::clamp(early_appex - limit, 0, 8);
 }
 
@@ -1646,7 +1674,8 @@ void shed_under_pressure() {
   if (now - last < 1000000000LL) return;
   if (!last_ns.compare_exchange_strong(last, now)) return;
 
-  long total_kb = 0, avail_kb = -1, swap_total_kb = 0, swap_free_kb = 0;
+  // A missing SwapFree is unknown, not evidence that swap is exhausted.
+  long total_kb = 0, avail_kb = -1, swap_total_kb = 0, swap_free_kb = -1;
   int seen = 0;
   if (FILE* f = fopen("/proc/meminfo", "re")) {
     char line[128];
@@ -1660,7 +1689,7 @@ void shed_under_pressure() {
   }
   const auto pressure = memory_pressure().sample(total_kb, avail_kb);
   if (pressure.incomplete) {
-    g->pressure.store(pressure);
+    publish_pressure(pressure);
     return;
   }
   const long pct = pressure.level;
@@ -1685,7 +1714,7 @@ void shed_under_pressure() {
     }
   }
   const int budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  g->pressure.store({static_cast<int16_t>(budget && pct >= 20 ? 20 : pct), false});
+  publish_pressure({static_cast<int16_t>(budget && pct >= 20 ? 20 : pct), false});
   if (!budget) return;
 
   struct Victim {

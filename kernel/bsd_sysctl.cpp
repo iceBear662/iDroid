@@ -231,7 +231,7 @@ const Entry kEntries[] = {
     {"vm.memory_pressure", {0}, [] { return i32(proc::memorystatus_level() < 25 ? 1 : 0); }},
     {"kern.memorystatus_vm_pressure_level", {0}, [] {
       int32_t lvl = proc::memorystatus_level();
-      return i32(lvl >= 25 ? 1 : lvl >= 12 ? 2 : 4);
+      return i32(proc::pressure_note(lvl));
     }},
     {"vm.swapusage", {2, 5}, [] {
       struct SwapUsage { uint64_t total, avail, used; uint32_t page_size, encrypted; };

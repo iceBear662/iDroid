@@ -180,6 +180,9 @@ struct MemoryPressure {
   }
 };
 MemoryPressure memory_pressure();
+// The same normal, warning and critical bits for sysctl and EVFILT_MEMORYSTATUS.
+constexpr uint32_t pressure_note(int level) { return level >= 25 ? 1u : level >= 12 ? 2u : 4u; }
+uint32_t watch_pressure(bool on);
 inline int32_t memorystatus_level() { return memory_pressure().level; }
 bool host_mem_available_bytes(uint64_t* out);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
