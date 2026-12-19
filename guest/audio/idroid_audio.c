@@ -191,7 +191,7 @@ static void volume_report(float v) {
 
 #if IDROID_AUDIO_MAC
 static float clamp_scalar(float s) {
-  if (s < 0.0f) return 0.0f;
+  if (!(s > 0.0f)) return 0.0f;
   if (s > 1.0f) return 1.0f;
   return s;
 }
@@ -201,7 +201,7 @@ static float scalar_to_db(float s) {
 }
 
 static float db_to_scalar(float db) {
-  if (db <= kMinVolumeDB) return 0.0f;
+  if (!(db > kMinVolumeDB)) return 0.0f;
   if (db >= kMaxVolumeDB) return 1.0f;
   return (db - kMinVolumeDB) / (kMaxVolumeDB - kMinVolumeDB);
 }
@@ -237,6 +237,11 @@ static void* volume_reader(void* arg) {
     if (ready > 0 && (p.revents & POLLIN)) {
       uint8_t r[8];
       ssize_t n = read(gVolumeDev, r, sizeof r);
+      if (n == 0) break;
+      if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN) continue;
+        break;
+      }
       if (n == (ssize_t)sizeof r) {
         uint32_t magic;
         float v;
@@ -327,10 +332,16 @@ static void* volume_reader(void* arg) {
         if (errno == EINTR) continue;
         break;
       }
-      if (ready > 0 && (p.revents & POLLIN)) {
+      if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+        close(gVolumeDev);
+        gVolumeDev = -1;
+      } else if (ready > 0 && (p.revents & POLLIN)) {
         uint8_t r[8];
         ssize_t n = read(gVolumeDev, r, sizeof r);
-        if (n == (ssize_t)sizeof r) {
+        if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+          close(gVolumeDev);
+          gVolumeDev = -1;
+        } else if (n == (ssize_t)sizeof r) {
           uint32_t magic;
           float v;
           memcpy(&magic, r, 4);
@@ -829,7 +840,10 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
   signal(SIGPIPE, SIG_IGN);
   gSpeaker = open("/dev/idroid-audio", O_WRONLY | O_CLOEXEC);
   const UInt32 format[4] = {0x55414449 /* 'IDAU' */, (UInt32)kSampleRate, kChannels, 16};
-  if (gSpeaker >= 0) write(gSpeaker, format, sizeof format);
+  if (gSpeaker >= 0) {
+    ssize_t w;
+    do { w = write(gSpeaker, format, sizeof format); } while (w < 0 && errno == EINTR);
+  }
   gVolumeDev = open("/dev/idroid-volume", O_RDWR | O_CLOEXEC);
   if (gVolumeDev >= 0) {
     int one = 1;
@@ -1004,11 +1018,10 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
     const Float32* in = src + (size_t)done * kChannels;
     for (size_t i = 0; i < samples; ++i) {
       float s = in[i];
-      if (s > 1.0f) s = 1.0f;
-      else if (s < -1.0f) s = -1.0f;
+      if (!(s >= -1.0f && s <= 1.0f)) s = (s > 1.0f) ? 1.0f : (s < -1.0f) ? -1.0f : 0.0f;
       pcm[i] = (int16_t)(s * 32767.0f);
     }
-    write(gSpeaker, pcm, (size_t)chunk * kBytesPerFrame);
+    if (write(gSpeaker, pcm, (size_t)chunk * kBytesPerFrame) < 0) break;
     done += chunk;
   }
 #else

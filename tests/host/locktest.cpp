@@ -438,6 +438,19 @@ int main() {
                     DFlock{0, 0, 0, kRead, SEEK_SET}, {kWrite, -1, 0, 0}, failures);
         check_timeout(fd, kSetlkwTimeout, failures);
         check_timeout(fd, kOfdSetlkwTimeout, failures);
+        for (int tcmd : {kSetlkwTimeout, kOfdSetlkwTimeout}) {
+          const timespec bad_timeouts[] = {{-1, 0}, {0, -1}, {0, 1000000000}};
+          for (const timespec& bad : bad_timeouts) {
+            memcpy(g_lock_buf + 1, &bad, sizeof bad);
+            DFlock bad_df{120, 1, 0, kWrite, SEEK_SET};
+            const auto br = guest_lock(fd, tcmd, bad_df);
+            if (br.err != darwin::EINVAL_) {
+              printf("invalid timed lock %d (%lld.%09ld): FAILED (err %d)\n", tcmd,
+                     (long long)bad.tv_sec, bad.tv_nsec, br.err);
+              failures++;
+            }
+          }
+        }
         guest_lock(ofd, kOfdSetlk, unlocked);
       }
       check_query("F_GETLK: no lock when nothing holds one", nullptr, fd, kGetlk,

@@ -18,6 +18,9 @@ inline constexpr uint32_t kMaxSigBytes = 64u * 1024u * 1024u;
 inline uint32_t be32(const uint8_t* p) {
   return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
 }
+inline uint64_t be64(const uint8_t* p) {
+  return (uint64_t(be32(p)) << 32) | be32(p + 4);
+}
 inline uint32_t le32(const uint8_t* p) {
   uint32_t v;
   memcpy(&v, p, 4);
@@ -117,6 +120,10 @@ inline void free_parsed_sig(ParsedSig* s) {
 }
 
 inline bool pread_all(int fd, void* buf, size_t len, uint64_t off) {
+  if (off > static_cast<uint64_t>(INT64_MAX) || len > static_cast<uint64_t>(INT64_MAX) - off) {
+    errno = EINVAL;
+    return false;
+  }
   auto* dst = static_cast<uint8_t*>(buf);
   size_t done = 0;
   while (done < len) {
@@ -284,16 +291,23 @@ inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true
   uint64_t base = 0;
   bool ok = false;
   if (!pread_all(fd, h, 32, 0)) return false;
-  if (be32(h) == 0xCAFEBABE) {  // fat: pick arm64
-    uint32_t n = be32(h + 4);
+  const uint32_t fat_magic = be32(h);
+  if (fat_magic == 0xCAFEBABE || fat_magic == 0xCAFEBABF) {  // 32- or 64-bit fat: pick arm64/arm64e
+    const bool wide = fat_magic == 0xCAFEBABF;
+    const uint32_t entsize = wide ? 32 : 20;
+    const uint32_t n = be32(h + 4);
     bool found_arch = false;
-    for (uint32_t i = 0; i < n && i < 8; ++i) {
-      uint8_t a[20];
-      if (!pread_all(fd, a, 20, 8 + i * 20)) break;
+    for (uint32_t i = 0; i < n && i < 64; ++i) {
+      uint8_t a[32];
+      if (!pread_all(fd, a, entsize, 8 + static_cast<uint64_t>(i) * entsize)) break;
       if (be32(a) == 0x0100000C) {
-        base = be32(a + 8);
-        found_arch = true;
-        if ((be32(a + 4) & 0xff) == 2) break;
+        const uint64_t slice_off = wide ? be64(a + 8) : be32(a + 8);
+        const bool arm64e = (be32(a + 4) & 0x00ffffffu) == 2u;
+        if (!found_arch || arm64e) {
+          base = slice_off;
+          found_arch = true;
+          if (arm64e) break;
+        }
       }
     }
     if (!found_arch || !pread_all(fd, h, 32, base)) return false;

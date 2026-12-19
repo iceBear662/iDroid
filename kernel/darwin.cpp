@@ -139,13 +139,15 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   uint32_t host_perms = (perms & 0777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
   r = fd >= 0 ? fchmod(fd, host_perms) : chmod(host_path, host_perms);
   if (r != 0) return err(errno);
-  uint16_t v = static_cast<uint16_t>(perms);
-  if (host_perms != perms) {
-    if (fd >= 0) fsetxattr(fd, kModeAttr, &v, 2, 0);
-    else setxattr(host_path, kModeAttr, &v, 2, 0);
-  } else {
-    if (fd >= 0) fremovexattr(fd, kModeAttr);
-    else removexattr(host_path, kModeAttr);
+  if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
+    uint16_t v = static_cast<uint16_t>(perms);
+    if (host_perms != perms) {
+      if (fd >= 0) fsetxattr(fd, kModeAttr, &v, 2, 0);
+      else setxattr(host_path, kModeAttr, &v, 2, 0);
+    } else {
+      if (fd >= 0) fremovexattr(fd, kModeAttr);
+      else removexattr(host_path, kModeAttr);
+    }
   }
   return 0;
 }
@@ -189,8 +191,9 @@ static int new_document_id(uint32_t* document) {
   if (root < 0) return err(errno);
   int e = 0;
   // Avoid waiting indefinitely for a guest that has itself locked "/".
-  for (int tries = 0; flock(root, LOCK_EX | LOCK_NB); ++tries) {
-    if (errno != EWOULDBLOCK || tries == 16) { e = err(errno); break; }
+  for (int tries = 0; flock(root, LOCK_EX | LOCK_NB);) {
+    if (errno == EINTR) continue;
+    if (errno != EWOULDBLOCK || tries++ == 16) { e = err(errno); break; }
     usleep(1000);
   }
   if (!e) {
@@ -351,7 +354,7 @@ bool get_guest_crtime(const char* host_path, int fd, bool follow, int64_t* sec, 
     // to the same open file. The descriptor's own type decides, not follow: O_SYMLINK opens a
     // directory as O_PATH too, and only a link (which carries no user.* xattr) is skipped.
     struct ::stat st;
-    if (n < 0 && errno == EBADF && fstat(fd, &st) == 0 && !S_ISLNK(st.st_mode)) {
+    if (n < 0 && errno == EBADF && fstat(fd, &st) == 0 && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
       char proc[32];
       path::format_proc_self_fd(proc, sizeof proc, fd);
       n = getxattr(proc, kCrtimeAttr, v, sizeof v);
@@ -607,11 +610,20 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
   uint32_t def = default_owner(host_path, fd);
   // /Applications and /Applications/Utilities default to root:admin (apply_guest_mode), so
   // that is what goes unrecorded there; root:wheel is kept as any other owner is.
-  struct ::stat lst;
   uint32_t def_gid = def;
-  if (def == 0 && (fd >= 0 ? fstat(fd, &lst) : (follow ? stat(host_path, &lst) : lstat(host_path, &lst))) == 0 &&
-      S_ISDIR(lst.st_mode) && is_macos_admin_dir(host_path, fd))
-    def_gid = 80;
+  if (g_macos_ssv && def == 0) {
+    const bool direct_path = host_path && strncmp(host_path, "/proc/self/fd/", 14) != 0;
+    struct ::stat lst;
+    if (direct_path) {
+      if (is_macos_admin_dir(host_path, -1) &&
+          (follow ? stat(host_path, &lst) : lstat(host_path, &lst)) == 0 &&
+          S_ISDIR(lst.st_mode))
+        def_gid = 80;
+    } else if ((fd >= 0 ? fstat(fd, &lst) : (follow ? stat(host_path, &lst) : lstat(host_path, &lst))) == 0 &&
+               S_ISDIR(lst.st_mode) && is_macos_admin_dir(host_path, fd)) {
+      def_gid = 80;
+    }
+  }
   int r;
   if (uid == def && gid == def_gid) {
     if (is_new) return 0;
@@ -691,10 +703,13 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
     }
     return;
   }
+  // Linux forbids user.* xattrs on anything other than regular files and directories.
+  const bool can_xattr = S_ISREG(st.st_mode) || S_ISDIR(st.st_mode);
   if (need_owner) {
     uint32_t own[2];
-    ssize_t on = fd >= 0 ? fgetxattr(fd, kOwnerAttr, own, 8)
-                         : (follow ? getxattr(host_path, kOwnerAttr, own, 8) : lgetxattr(host_path, kOwnerAttr, own, 8));
+    ssize_t on = !can_xattr ? -1
+                 : fd >= 0 ? fgetxattr(fd, kOwnerAttr, own, 8)
+                           : (follow ? getxattr(host_path, kOwnerAttr, own, 8) : lgetxattr(host_path, kOwnerAttr, own, 8));
     if (on == 8) {
       st.st_uid = own[0];
       st.st_gid = own[1];
@@ -703,7 +718,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       if (st.st_uid == 0 && S_ISDIR(st.st_mode) && is_macos_admin_dir(host_path, fd)) st.st_gid = 80;
     }
   }
-  if (!need_mode || S_ISLNK(st.st_mode)) return;
+  if (!need_mode || !can_xattr) return;
   uint16_t v;
   ssize_t n = fd >= 0 ? fgetxattr(fd, kModeAttr, &v, 2)
                       : (follow ? getxattr(host_path, kModeAttr, &v, 2) : lgetxattr(host_path, kModeAttr, &v, 2));

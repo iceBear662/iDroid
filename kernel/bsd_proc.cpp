@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -78,6 +79,56 @@ bool parse_i64_tok(const char* s, const char* e, int64_t* out) {
   if (!parse_u64_tok(s, e, &v)) return false;
   *out = neg ? -static_cast<int64_t>(v) : static_cast<int64_t>(v);
   return true;
+}
+
+void target_start_time(int32_t pid, uint64_t* sec_out, uint64_t* usec_out) {
+  *sec_out = static_cast<uint64_t>(g_start);
+  *usec_out = 0;
+  const int hp = proc::host_pid_of(pid);
+  if (hp <= 0) return;
+  static const long clk_tck = sysconf(_SC_CLK_TCK);
+  if (clk_tck <= 0) return;
+  char spath[64], line[1024];
+  path::format_proc_pid(spath, sizeof spath, hp, "/stat");
+  int fd = open(spath, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  ssize_t nr = read(fd, line, sizeof line - 1);
+  close(fd);
+  if (nr <= 0) return;
+  line[nr] = '\0';
+  const char* end = strrchr(line, ')');
+  if (!end) return;
+  const char* p = end + 1;
+  const char* lim = line + nr;
+  uint64_t start_ticks = 0;
+  for (int field = 3; field <= 22; ++field) {
+    const char *ts = nullptr, *te = nullptr;
+    if (!next_stat_tok(p, lim, &ts, &te)) return;
+    if (field == 22 && !parse_u64_tok(ts, te, &start_ticks)) return;
+  }
+  struct timespec rt{}, bt{};
+#ifdef CLOCK_BOOTTIME
+  const clockid_t boot_clk = CLOCK_BOOTTIME;
+#else
+  const clockid_t boot_clk = CLOCK_MONOTONIC;
+#endif
+  if (clock_gettime(CLOCK_REALTIME, &rt) != 0 || clock_gettime(boot_clk, &bt) != 0) return;
+  const uint64_t hz = static_cast<uint64_t>(clk_tck);
+  int64_t sec = static_cast<int64_t>(rt.tv_sec) - static_cast<int64_t>(bt.tv_sec) +
+                static_cast<int64_t>(start_ticks / hz);
+  int64_t nsec = static_cast<int64_t>(rt.tv_nsec) - static_cast<int64_t>(bt.tv_nsec) +
+                 static_cast<int64_t>((start_ticks % hz) * 1000000000ULL / hz);
+  while (nsec < 0) {
+    nsec += 1000000000LL;
+    --sec;
+  }
+  while (nsec >= 1000000000LL) {
+    nsec -= 1000000000LL;
+    ++sec;
+  }
+  if (sec <= 0) return;
+  *sec_out = static_cast<uint64_t>(sec);
+  *usec_out = static_cast<uint64_t>(nsec / 1000LL);
 }
 
 }  // namespace
@@ -310,10 +361,12 @@ Sys proc_info(Ctx&, const uint64_t* a) {
         memcpy(b, v, 48);
         strncpy(reinterpret_cast<char*>(b + 48), exe_name(target_path), 16);
         strncpy(reinterpret_cast<char*>(b + 64), exe_name(target_path), 32);
-        uint32_t pgid = static_cast<uint32_t>(self);
+        uint32_t pgid = static_cast<uint32_t>(proc::pgid_of(self));
         memcpy(b + 100, &pgid, 4);
-        uint64_t start = static_cast<uint64_t>(g_start);
-        memcpy(b + 120, &start, 8);
+        uint64_t start_sec = 0, start_usec = 0;
+        target_start_time(self, &start_sec, &start_usec);
+        memcpy(b + 120, &start_sec, 8);
+        memcpy(b + 128, &start_usec, 8);
       };
       auto taskinfo = [pid](uint8_t* b) {
         uint8_t task[96] = {};
@@ -380,7 +433,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
         case 13: {  // PROC_PIDT_SHORTBSDINFO
           uint8_t b[64] = {};
           uint32_t v[4] = {static_cast<uint32_t>(self), static_cast<uint32_t>(target_ppid),
-                           static_cast<uint32_t>(self), 2};
+                           static_cast<uint32_t>(proc::pgid_of(self)), 2};
           memcpy(b, v, 16);
           strncpy(reinterpret_cast<char*>(b + 16), exe_name(target_path), 16);
           uint32_t tail[7] = {0x10 /*LP64*/, cr.euid, cr.egid, cr.ruid, cr.rgid, cr.svuid, cr.svgid};

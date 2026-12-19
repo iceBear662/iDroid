@@ -105,7 +105,7 @@ final class GuestClipboard {
         ClipboardManager manager = a.getSystemService(ClipboardManager.class);
         CharSequence content = null;
         if (toGuest) {
-            ClipData clip = manager.getPrimaryClip();
+            ClipData clip = manager != null ? manager.getPrimaryClip() : null;
             if (clip != null && clip.getItemCount() > 0) content = clip.getItemAt(0).getText();
             if (content == null || content.length() == 0) {
                 busy = false;
@@ -125,12 +125,17 @@ final class GuestClipboard {
                     whenFocused(panel -> {
                         busy = false;
                         if (Device.current(panel) != device || (mac && panel != a)) return;
-                        panel.getSystemService(ClipboardManager.class).setPrimaryClip(
+                        ClipboardManager cm = panel.getSystemService(ClipboardManager.class);
+                        if (cm == null) {
+                            Toast.makeText(panel, R.string.clip_failed, Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        cm.setPrimaryClip(
                                 ClipData.newPlainText(mac ? "macOS" : "iOS", new String(reply, HEADER,
                                         count - HEADER, StandardCharsets.UTF_8)));
                         Toast.makeText(panel, R.string.clip_ok, Toast.LENGTH_SHORT).show();
                     });
-                    if (a.hasWindowFocus()) onPanelFocus((MainActivity) a);
+                    if (a instanceof MainActivity && a.hasWindowFocus()) onPanelFocus((MainActivity) a);
                     return;
                 }
                 busy = false;
@@ -200,15 +205,31 @@ final class GuestClipboard {
 
     private static void wake(File inbox, byte command) throws ErrnoException, IOException {
         FileDescriptor fd = pipe(inbox, ".wake", OsConstants.O_WRONLY);
-        try { Os.write(fd, new byte[]{command}, 0, 1); }
-        finally { Os.close(fd); }
+        try {
+            byte[] buf = new byte[]{command};
+            for (;;) {
+                try {
+                    Os.write(fd, buf, 0, 1);
+                    return;
+                } catch (ErrnoException e) {
+                    if (e.errno != OsConstants.EINTR) throw e;
+                }
+            }
+        } finally {
+            try { Os.close(fd); } catch (ErrnoException ignored) {}
+        }
     }
 
     private static FileDescriptor pipe(File dir, String name, int mode) throws ErrnoException, IOException {
         FileDescriptor fd = Os.open(new File(dir, name).getPath(),
                 mode | OsConstants.O_NONBLOCK | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC, 0);
-        if (OsConstants.S_ISFIFO(Os.fstat(fd).st_mode)) return fd;
-        Os.close(fd);
+        try {
+            if (OsConstants.S_ISFIFO(Os.fstat(fd).st_mode)) return fd;
+        } catch (ErrnoException | RuntimeException e) {
+            try { Os.close(fd); } catch (ErrnoException ignored) {}
+            throw e;
+        }
+        try { Os.close(fd); } catch (ErrnoException ignored) {}
         throw new IOException();
     }
 
@@ -222,8 +243,19 @@ final class GuestClipboard {
         try {
             FileDescriptor output = pipe(dir, "idroid-clip-in", OsConstants.O_WRONLY);
             try {
-                if (Os.write(output, packet, 0, packet.length) != packet.length) return 0;
-            } finally { Os.close(output); }
+                int written;
+                for (;;) {
+                    try {
+                        written = Os.write(output, packet, 0, packet.length);
+                        break;
+                    } catch (ErrnoException e) {
+                        if (e.errno != OsConstants.EINTR) throw e;
+                    }
+                }
+                if (written != packet.length) return 0;
+            } finally {
+                try { Os.close(output); } catch (ErrnoException ignored) {}
+            }
             long deadline = SystemClock.elapsedRealtime() + 15000;
             while (SystemClock.elapsedRealtime() < deadline) {
                 SystemClock.sleep(40);
@@ -231,9 +263,13 @@ final class GuestClipboard {
                     int n = Os.read(input, reply, 0, reply.length);
                     if (n >= HEADER && ByteBuffer.wrap(reply).getLong(1) == token)
                         return reply[0] == 1 ? n : reply[0] == 2 ? -1 : reply[0] == 3 ? -2 : 0;
-                } catch (ErrnoException e) { if (e.errno != OsConstants.EAGAIN) throw e; }
+                } catch (ErrnoException e) {
+                    if (e.errno != OsConstants.EAGAIN && e.errno != OsConstants.EINTR) throw e;
+                }
             }
             return 0;
-        } finally { Os.close(input); }
+        } finally {
+            try { Os.close(input); } catch (ErrnoException ignored) {}
+        }
     }
 }

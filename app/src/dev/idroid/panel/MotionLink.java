@@ -94,7 +94,7 @@ final class MotionLink implements SensorEventListener {
     }
 
     synchronized void release() {
-        if (--users != 0) return;
+        if (users <= 0 || --users != 0) return;
         display = null;
         stop();
         if (worker != null) {
@@ -150,8 +150,13 @@ final class MotionLink implements SensorEventListener {
         for (float component : portrait) data.putFloat(component);
         SensorManager.getRotationMatrixFromVector(matrix, portrait);
         SensorManager.getOrientation(matrix, angles);
-        data.putFloat(magnetic ? (float)((Math.toDegrees(angles[0]) + 360) % 360) : -1);
-        data.putFloat(magnetic ? headingError : -1);
+        float heading = -1;
+        if (magnetic && Float.isFinite(angles[0])) {
+            heading = (float) ((Math.toDegrees(angles[0]) + 360.0) % 360.0);
+            if (heading >= 360.0f) heading = 0.0f;
+        }
+        data.putFloat(heading);
+        data.putFloat(magnetic && Float.isFinite(headingError) ? headingError : -1);
         return data.array();
     }
 
@@ -167,15 +172,17 @@ final class MotionLink implements SensorEventListener {
     }
 
     @Override public synchronized void onSensorChanged(SensorEvent event) {
-        if (!listening || worker.getLooper() != android.os.Looper.myLooper()) return;
+        if (!listening || worker == null || worker.getLooper() != android.os.Looper.myLooper()) return;
+        if (event == null || event.sensor == null || event.values == null) return;
         int type = event.sensor.getType();
         if (type == Sensor.TYPE_GAME_ROTATION_VECTOR) type = Sensor.TYPE_ROTATION_VECTOR;
         for (int i = 0; i < TYPES.length; i++) {
             if (type != TYPES[i] || event.timestamp <= times[i]) continue;
             float[] v = event.values;
+            if (v.length < 3) return;
             if (i == 5) {
                 SensorManager.getQuaternionFromVector(quaternion, v);
-                headingError = v.length > 4 && v[4] >= 0 ? (float)Math.toDegrees(v[4]) : -1;
+                headingError = v.length > 4 && Float.isFinite(v[4]) && v[4] >= 0 ? (float)Math.toDegrees(v[4]) : -1;
             } else System.arraycopy(v, 0, values, 3 * i, 3);
             if (i == 2) accuracy = event.accuracy;
             times[i] = event.timestamp;

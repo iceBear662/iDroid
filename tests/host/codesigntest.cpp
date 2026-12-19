@@ -30,6 +30,11 @@ static void put_be32(std::vector<uint8_t>& buf, size_t off, uint32_t v) {
   buf[off + 3] = static_cast<uint8_t>(v);
 }
 
+static void put_be64(std::vector<uint8_t>& buf, size_t off, uint64_t v) {
+  put_be32(buf, off, static_cast<uint32_t>(v >> 32));
+  put_be32(buf, off + 4, static_cast<uint32_t>(v));
+}
+
 static void put_le32(std::vector<uint8_t>& buf, size_t off, uint32_t v) {
   memcpy(buf.data() + off, &v, 4);
 }
@@ -459,6 +464,42 @@ int main() {
           "parse_cdhash_at matches parse_macho_signature SHA-256 cdhash");
     check(!cp::parse_cdhash_at(fd, 256, 8, fast_cdhash), "parse_cdhash_at rejects short sig_size");
     check(!cp::parse_cdhash_at(fd, 0, 64, fast_cdhash), "parse_cdhash_at rejects non-superblob offset");
+    if (fd >= 0) close(fd);
+    cp::free_parsed_sig(&sig);
+  }
+
+  // 9. 64-bit fat Mach-O (0xCAFEBABF) with >8 slices selects arm64e (with PTRAUTH cap bit)
+  //    over earlier arm64 and masks cpusubtype with 0x00ffffff.
+  {
+    auto slice_arm64 = build_thin_macho(build_superblob({{0, build_codedir(0x20400, 2, "fat64.arm64", true, "TEAM1", true)}}));
+    auto slice_arm64e = build_thin_macho(build_superblob({{0, build_codedir(0x20400, 2, "fat64.arm64e", true, "TEAM2", true)}}));
+    const uint32_t nslices = 10;
+    const size_t off_arm64 = 512;
+    const size_t off_arm64e = off_arm64 + ((slice_arm64.size() + 63) & ~size_t(63));
+    std::vector<uint8_t> fat64(off_arm64e + slice_arm64e.size(), 0);
+    put_be32(fat64, 0, 0xCAFEBABF);
+    put_be32(fat64, 4, nslices);
+    for (uint32_t i = 0; i < 8; ++i) {
+      put_be32(fat64, 8 + i * 32, 0x01000007);  // x86_64 filler
+    }
+    // Slice 8: arm64 (subtype 0)
+    put_be32(fat64, 8 + 8 * 32, 0x0100000C);
+    put_be32(fat64, 8 + 8 * 32 + 4, 0x00000000);
+    put_be64(fat64, 8 + 8 * 32 + 8, off_arm64);
+    put_be64(fat64, 8 + 8 * 32 + 16, slice_arm64.size());
+    // Slice 9: arm64e with CPU_SUBTYPE_PTRAUTH_ABI high byte (0x80000002)
+    put_be32(fat64, 8 + 9 * 32, 0x0100000C);
+    put_be32(fat64, 8 + 9 * 32 + 4, 0x80000002);
+    put_be64(fat64, 8 + 9 * 32 + 8, off_arm64e);
+    put_be64(fat64, 8 + 9 * 32 + 16, slice_arm64e.size());
+    memcpy(fat64.data() + off_arm64, slice_arm64.data(), slice_arm64.size());
+    memcpy(fat64.data() + off_arm64e, slice_arm64e.data(), slice_arm64e.size());
+    int fd = make_memfd(fat64);
+    cp::ParsedSig sig{};
+    check(fd >= 0 && cp::parse_macho_signature(fd, &sig), "64-bit fat binary with >8 slices parses");
+    check(strcmp(sig.ident, "fat64.arm64e") == 0 && strcmp(sig.team, "TEAM2") == 0 &&
+              sig.slice_offset == off_arm64e,
+          "64-bit fat binary picks arm64e slice past index 8");
     if (fd >= 0) close(fd);
     cp::free_parsed_sig(&sig);
   }

@@ -534,3 +534,32 @@ func TestAPFSPartitionMalformedGPT(t *testing.T) {
 		t.Fatalf("magic = %q, err = %v", m, err)
 	}
 }
+
+type udifEOFAtEnd struct {
+	r    io.ReaderAt
+	size int64
+}
+
+func (e udifEOFAtEnd) ReadAt(p []byte, off int64) (int, error) {
+	n, err := e.r.ReadAt(p, off)
+	if err == nil && off+int64(n) == e.size {
+		return n, io.EOF
+	}
+	return n, err
+}
+
+func TestUDIFOpenAcceptsEOFAtExactEnd(t *testing.T) {
+	plain := bytes.Repeat([]byte{0x5a}, udifSector)
+	dmg := buildSyntheticUDIF(t, []synthChunk{
+		{kind: udifRaw, sector: 0, sectors: 1, payload: plain},
+	})
+	src := udifEOFAtEnd{r: bytes.NewReader(dmg), size: int64(len(dmg))}
+	d, err := openUDIF(src, int64(len(dmg)))
+	if err != nil {
+		t.Fatalf("openUDIF failed on exact-end io.EOF: %v", err)
+	}
+	got := make([]byte, udifSector)
+	if _, err := d.ReadAt(got, 0); err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("ReadAt after exact-end openUDIF: err=%v", err)
+	}
+}

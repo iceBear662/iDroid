@@ -116,15 +116,20 @@ final class VideoDecoderLink implements Closeable {
             if (e.errno != OsConstants.ENOENT) throw new IOException(e);
         }
         LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_STREAM);
+        LocalServerSocket listener = null;
         try {
             socket.bind(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
             bound = socket;
-            LocalServerSocket listener = new LocalServerSocket(socket.getFileDescriptor());
-            new Thread(() -> serve(listener), "video-link").start();
+            listener = new LocalServerSocket(socket.getFileDescriptor());
+            LocalServerSocket server = listener;
+            new Thread(() -> serve(server), "video-link").start();
         } catch (IOException | RuntimeException e) {
             if (bound != null) path.delete();
             bound = null;
-            socket.close();
+            if (listener != null) {
+                try { listener.close(); } catch (IOException ignored) {}
+            }
+            try { socket.close(); } catch (IOException ignored) {}
             throw e;
         }
     }
@@ -159,7 +164,13 @@ final class VideoDecoderLink implements Closeable {
                         continue;
                     }
                     current.add(peer);
-                    new Thread(() -> servePeer(peer), "video-decoder").start();
+                    try {
+                        new Thread(() -> servePeer(peer), "video-decoder").start();
+                    } catch (RuntimeException | Error e) {
+                        current.remove(peer);
+                        try { peer.close(); } catch (IOException ignored) {}
+                        throw e;
+                    }
                 }
             }
         } catch (IOException e) {
@@ -416,7 +427,7 @@ final class VideoDecoderLink implements Closeable {
                 }
                 while (!closed) {
                     // 暂停时只延长两次请求间的等待，读半包或写回受阻仍按 5 秒超时。
-                    if (Os.poll(poll, PAUSE_MS) == 0 || closed) return;
+                    if (pollInput(poll, PAUSE_MS) == 0 || closed) return;
                     int size = stream.readSample();
                     if (closed) return;
                     if (stream.aerial) {
@@ -460,7 +471,9 @@ final class VideoDecoderLink implements Closeable {
             if (eos) {
                 codec.queueInputBuffer(index, 0, 0, 0, EOS);
             } else {
-                long pts = stream.putSample(codec.getInputBuffer(index));
+                ByteBuffer inputBuf = codec.getInputBuffer(index);
+                if (inputBuf == null) throw new IOException("No codec input buffer");
+                long pts = stream.putSample(inputBuf);
                 codec.queueInputBuffer(index, 0, size, pts, 0);
             }
             // 普通请求只短等第一帧，后续取已就绪的输出。EOS 必须排空延迟帧。
@@ -535,7 +548,8 @@ final class VideoDecoderLink implements Closeable {
                 throw new IOException("Unexpected decoder image format");
             }
             Rect crop = image.getCropRect();
-            if (crop.width() != stream.width || crop.height() != stream.height || ((crop.left | crop.top) & 1) != 0)
+            if (crop.left < 0 || crop.top < 0 || crop.width() != stream.width
+                    || crop.height() != stream.height || ((crop.left | crop.top) & 1) != 0)
                 throw new IOException("Unsupported crop");
             Image.Plane[] p = image.getPlanes();
             if (p.length != 3) throw new IOException("Expected three YUV plane views");
@@ -576,10 +590,33 @@ final class VideoDecoderLink implements Closeable {
             return false;
         }
 
-        private ByteBuffer origin(Image.Plane plane, int x, int y) {
+        private ByteBuffer origin(Image.Plane plane, int x, int y) throws IOException {
             ByteBuffer data = plane.getBuffer();
-            data.position(data.position() + y * plane.getRowStride() + x * plane.getPixelStride());
+            if (data == null) throw new IOException("Missing YUV plane buffer");
+            long shift = (long) y * plane.getRowStride() + (long) x * plane.getPixelStride();
+            long target = data.position() + shift;
+            if (shift < 0 || target < 0 || target > data.limit())
+                throw new IOException("YUV crop exceeds plane bounds");
+            data.position((int) target);
             return data;
+        }
+
+        private int pollInput(StructPollfd[] poll, int timeoutMs) throws ErrnoException {
+            long deadline = timeoutMs > 0 ? SystemClock.uptimeMillis() + timeoutMs : 0;
+            for (;;) {
+                int wait = timeoutMs;
+                if (timeoutMs > 0) {
+                    long left = deadline - SystemClock.uptimeMillis();
+                    if (left <= 0) return 0;
+                    wait = (int) Math.min(left, Integer.MAX_VALUE);
+                }
+                poll[0].revents = 0;
+                try {
+                    return Os.poll(poll, wait);
+                } catch (ErrnoException e) {
+                    if (e.errno != OsConstants.EINTR) throw e;
+                }
+            }
         }
     }
 }

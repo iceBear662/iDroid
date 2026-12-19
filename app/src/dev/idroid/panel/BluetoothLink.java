@@ -116,7 +116,7 @@ final class BluetoothLink {
             bound.bind(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
             listener = new LocalServerSocket(bound.getFileDescriptor());
         } catch (IOException | RuntimeException e) {
-            bound.close();
+            try { bound.close(); } catch (IOException ignored) { }
             throw e;
         }
         new Thread(this::serve, "bluetooth-discovery").start();
@@ -195,7 +195,9 @@ final class BluetoothLink {
                     if (!closed) Log.w(TAG, "Bluetooth scan unavailable");
                 } finally {
                     synchronized (this) { current = null; }
-                    if (!transferred) peer.close();
+                    if (!transferred) {
+                        try { peer.close(); } catch (IOException ignored) { }
+                    }
                 }
             }
         } catch (IOException e) {
@@ -222,11 +224,11 @@ final class BluetoothLink {
         Os.fcntlInt(fd, OsConstants.F_SETFL, OsConstants.O_NONBLOCK);
         // 'P' for power, 'I' for Inquiry, 'V' for visibility, 'C' for Classic, 'G' for GATT.
         // A silent connection is LE. Ignore transient filter changes.
-        boolean explicit = Os.poll(fds, 350) != 0;
+        boolean explicit = poll(fds, 350) != 0;
         if (explicit) {
             byte[] msg = new byte[9];
             if (closed || (p.revents & OsConstants.POLLIN) == 0) return false;
-            int length = Os.read(fd, msg, 0, msg.length);
+            int length = read(fd, msg);
             // 'C' identifies a selected Classic audio result. Like a
             // visibility offer, this can outlive focus during Android's UI.
             if (length == 7 && msg[0] == 'C') {
@@ -239,7 +241,7 @@ final class BluetoothLink {
             }
             if (length > 0 && msg[0] == 'G') {
                 synchronized (this) {
-                    if (closed || gatt != null || Os.poll(fds, 0) != 0) return false;
+                    if (closed || gatt != null || poll(fds, 0) != 0) return false;
                     Peripheral target = peers.take(msg, length, SystemClock.elapsedRealtime());
                     if (target == null) return false;
                     gatt = peer;
@@ -268,7 +270,7 @@ final class BluetoothLink {
                     activity.runOnUiThread(() -> { if (!closed) reconcile.run(); });
                 }
             }
-            if (msg[0] != 'I' || !search.hasInput() || Os.poll(fds, 350) != 0) return false;
+            if (msg[0] != 'I' || !search.hasInput() || poll(fds, 350) != 0) return false;
         }
         synchronized (this) {
             if (closed) return false;
@@ -292,13 +294,13 @@ final class BluetoothLink {
             // Wait for the first Inquiry to finish. Leaving the page or turning
             // Bluetooth off closes the socket instead. Ignore brief restarts.
             byte[] done = new byte[2];
-            if (closed || Os.poll(fds, BluetoothDiscovery.SCAN_MS) <= 0
-                    || Os.read(fds[0].fd, done, 0, done.length) != 1 || done[0] != 'D'
-                    || Os.poll(fds, 350) != 0 || !offers.consume(request)) return;
+            if (closed || poll(fds, BluetoothDiscovery.SCAN_MS) <= 0
+                    || read(fds[0].fd, done) != 1 || done[0] != 'D'
+                    || poll(fds, 350) != 0 || !offers.consume(request)) return;
             BluetoothAdapter adapter = adapter(activity);
             if (adapter == null || !BluetoothInquiry.idle(activity, adapter)
                     || !activity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_BLUETOOTH)
-                    || Os.poll(fds, 0) != 0) return;
+                    || poll(fds, 0) != 0) return;
             activity.runOnUiThread(() -> finishVisibility(peer, true));
             posted = true;
         } catch (ErrnoException | IOException | RuntimeException ignored) {
@@ -321,7 +323,7 @@ final class BluetoothLink {
 
     private void scan(LocalSocket peer, StructPollfd[] fds, boolean classicRequest) {
         try (LocalSocket owned = peer) {
-            if (closed || Os.poll(fds, 0) != 0) return;
+            if (closed || poll(fds, 0) != 0) return;
             if (classicRequest) BluetoothInquiry.scan(activity.getApplicationContext(), fds, inquiry, pairing.audio);
             else scanLe(owned.getFileDescriptor(), fds);
         } catch (ErrnoException | IOException | RuntimeException e) {
@@ -386,7 +388,7 @@ final class BluetoothLink {
                     if (packet == null) return;
                     synchronized (BluetoothLink.this) {
                         if (closed || stopped || le == null || le.getFileDescriptor() != fd) return;
-                        if (Os.write(fd, packet, 0, packet.length) == packet.length && result.isConnectable()) {
+                        if (write(fd, packet) == packet.length && result.isConnectable()) {
                             Peripheral target = new Peripheral(device, record);
                             if (!target.services.isEmpty()) peers.add(packet, target);
                         }
@@ -401,10 +403,48 @@ final class BluetoothLink {
         try {
             scanner.startScan(callback);
             long left = end - SystemClock.elapsedRealtime();
-            if (left > 0 && !closed) Os.poll(fds, (int) left);
+            if (left > 0 && !closed) poll(fds, (int) Math.min(left, Integer.MAX_VALUE));
         } finally {
             callback.stopped = true;
-            scanner.stopScan(callback);
+            try { scanner.stopScan(callback); } catch (RuntimeException ignored) { }
+        }
+    }
+
+    private static int poll(StructPollfd[] fds, int timeoutMs) throws ErrnoException {
+        long deadline = timeoutMs > 0 ? SystemClock.uptimeMillis() + timeoutMs : 0;
+        for (;;) {
+            int wait = timeoutMs;
+            if (timeoutMs > 0) {
+                long left = deadline - SystemClock.uptimeMillis();
+                if (left <= 0) return 0;
+                wait = (int) Math.min(left, Integer.MAX_VALUE);
+            }
+            fds[0].revents = 0;
+            try {
+                return Os.poll(fds, wait);
+            } catch (ErrnoException e) {
+                if (e.errno != OsConstants.EINTR) throw e;
+            }
+        }
+    }
+
+    private static int read(FileDescriptor fd, byte[] buf) throws ErrnoException, java.io.InterruptedIOException {
+        for (;;) {
+            try {
+                return Os.read(fd, buf, 0, buf.length);
+            } catch (ErrnoException e) {
+                if (e.errno != OsConstants.EINTR) throw e;
+            }
+        }
+    }
+
+    private static int write(FileDescriptor fd, byte[] buf) throws ErrnoException, java.io.InterruptedIOException {
+        for (;;) {
+            try {
+                return Os.write(fd, buf, 0, buf.length);
+            } catch (ErrnoException e) {
+                if (e.errno != OsConstants.EINTR) throw e;
+            }
         }
     }
 }

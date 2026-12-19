@@ -171,6 +171,24 @@ static int runOrientationHelper(const char *what) {
   return WIFEXITED(status) && WEXITSTATUS(status) <= 1 ? WEXITSTATUS(status) : -1;
 }
 
+static BOOL writeAllFd(int fd, const void* buf, size_t len) {
+  const uint8_t* p = (const uint8_t*)buf;
+  while (len > 0) {
+    ssize_t n = write(fd, p, len);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return NO;
+    }
+    if (n == 0) {
+      errno = EIO;
+      return NO;
+    }
+    p += (size_t)n;
+    len -= (size_t)n;
+  }
+  return YES;
+}
+
 static void reportOrientationLock(BOOL locked) {
   int fd = open("/dev/idroid-orientation-lock", O_WRONLY | O_CLOEXEC);
   if (fd < 0) {
@@ -178,10 +196,10 @@ static void reportOrientationLock(BOOL locked) {
     return;
   }
   const char *val = locked ? "1\n" : "0\n";
-  ssize_t n = write(fd, val, 2);
+  BOOL ok = writeAllFd(fd, val, 2);
   int err = errno;
   close(fd);
-  if (n != 2) {
+  if (!ok) {
     NSLog(@"orientation-lock write: %s", strerror(err));
     return;
   }
@@ -220,11 +238,13 @@ static void watchHome(void) {
     char part[sizeof kHomeReady + 5];
     snprintf(part, sizeof part, "%s.part", kHomeReady);
     int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    bool written = fd >= 0 && write(fd, "1\n", 2) == 2;
+    bool written = fd >= 0 && writeAllFd(fd, "1\n", 2);
     if (fd >= 0 && close(fd) != 0) written = false;
-    if (!written || rename(part, kHomeReady) != 0)
-      NSLog(@"%s: %s", kHomeReady, strerror(errno));
-    else {
+    if (!written || rename(part, kHomeReady) != 0) {
+      int err = errno;
+      unlink(part);
+      NSLog(@"%s: %s", kHomeReady, strerror(err));
+    } else {
       NSLog(@"the Home Screen is up");
       dispatch_async(orientationLockQueue(), ^{
         gSpringBoardReady = YES;
@@ -252,23 +272,39 @@ static NSString* executableProblem(NSString* path) {
   if (magic == FAT_CIGAM) {
     uint32_t n = OSSwapBigToHostInt32(((const struct fat_header*)base)->nfat_arch);
     const struct fat_arch* a = (const struct fat_arch*)(base + sizeof(struct fat_header));
-    for (uint32_t i = 0; i < n && (const uint8_t*)(a + i + 1) <= base + d.length; ++i)
-      if ((cpu_type_t)OSSwapBigToHostInt32(a[i].cputype) == CPU_TYPE_ARM64) [slices addObject:@(OSSwapBigToHostInt32(a[i].offset))];
+    size_t maxArch = (d.length - sizeof(struct fat_header)) / sizeof(struct fat_arch);
+    uint32_t limit = maxArch < n ? (uint32_t)maxArch : n;
+    for (uint32_t i = 0; i < limit; ++i)
+      if ((cpu_type_t)OSSwapBigToHostInt32(a[i].cputype) == CPU_TYPE_ARM64)
+        [slices addObject:@(OSSwapBigToHostInt32(a[i].offset))];
+  } else if (magic == FAT_CIGAM_64) {
+    uint32_t n = OSSwapBigToHostInt32(((const struct fat_header*)base)->nfat_arch);
+    const struct fat_arch_64* a = (const struct fat_arch_64*)(base + sizeof(struct fat_header));
+    size_t maxArch = (d.length - sizeof(struct fat_header)) / sizeof(struct fat_arch_64);
+    uint32_t limit = maxArch < n ? (uint32_t)maxArch : n;
+    for (uint32_t i = 0; i < limit; ++i)
+      if ((cpu_type_t)OSSwapBigToHostInt32(a[i].cputype) == CPU_TYPE_ARM64)
+        [slices addObject:@(OSSwapBigToHostInt64(a[i].offset))];
   } else if (magic == MH_MAGIC_64 && ((const struct mach_header_64*)base)->cputype == CPU_TYPE_ARM64) {
     [slices addObject:@0];
   }
   if (!slices.count) return @"It has no 64-bit ARM code.";
   for (NSNumber* o in slices) {
     uint64_t at = o.unsignedLongLongValue;
-    if (at + sizeof(struct mach_header_64) > d.length) return @"Its executable is cut short.";
+    if (at > d.length || d.length - at < sizeof(struct mach_header_64))
+      return @"Its executable is cut short.";
     const struct mach_header_64* mh = (const struct mach_header_64*)(base + at);
-    uint64_t end = at + sizeof *mh + mh->sizeofcmds;
-    if (end > d.length) return @"Its executable is cut short.";
-    at += sizeof *mh;
-    for (uint32_t i = 0; i < mh->ncmds && at + sizeof(struct encryption_info_command_64) <= end; ++i) {
+    if (mh->magic != MH_MAGIC_64) return @"Its executable is cut short.";
+    uint64_t cmds_off = at + sizeof *mh;
+    if (mh->sizeofcmds > d.length - cmds_off) return @"Its executable is cut short.";
+    uint64_t end = cmds_off + mh->sizeofcmds;
+    at = cmds_off;
+    for (uint32_t i = 0; i < mh->ncmds && end - at >= sizeof(struct load_command); ++i) {
       const struct load_command* lc = (const struct load_command*)(base + at);
-      if (lc->cmdsize < sizeof *lc) break;
-      if (lc->cmd == LC_ENCRYPTION_INFO_64 && ((const struct encryption_info_command_64*)lc)->cryptid)
+      if (lc->cmdsize < sizeof *lc || lc->cmdsize > end - at) break;
+      if (lc->cmd == LC_ENCRYPTION_INFO_64 &&
+          lc->cmdsize >= sizeof(struct encryption_info_command_64) &&
+          ((const struct encryption_info_command_64*)lc)->cryptid)
         return @"It is encrypted by the App Store. Only decrypted IPA files can be installed.";
       at += lc->cmdsize;
     }
@@ -996,17 +1032,7 @@ static const uint32_t kPkgMaxArgLen = 16384u;
 static const size_t kPkgMaxTotalBytes = 256u * 1024u;
 
 static BOOL pkgWriteAll(int fd, const void* buf, size_t len) {
-  const uint8_t* p = (const uint8_t*)buf;
-  while (len > 0) {
-    ssize_t n = write(fd, p, len);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      return NO;
-    }
-    p += (size_t)n;
-    len -= (size_t)n;
-  }
-  return YES;
+  return writeAllFd(fd, buf, len);
 }
 
 static BOOL pkgReadAll(int fd, void* buf, size_t len) {
@@ -1254,10 +1280,10 @@ static void pkgRestartSpringBoard(void) {
 static BOOL pkgRestartUserspace(void) {
   const char* tmp = "/private/var/idroid/reboot-request.tmp";
   const char* marker = "/private/var/idroid/reboot-request";
-  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd < 0) return NO;
   const char request[] = "restart\n";
-  BOOL written = write(fd, request, sizeof(request) - 1) == sizeof(request) - 1;
+  BOOL written = writeAllFd(fd, request, sizeof(request) - 1);
   if (close(fd) != 0) written = NO;
   if (!written || rename(tmp, marker) != 0) {
     unlink(tmp);
@@ -1370,7 +1396,7 @@ static int pkgRunAllowedBinary(int cfd, const char* binPath, uint32_t argc, char
     }
     for (int i = 0; i < 4; ++i) {
       if (pfds[i].fd < 0 || !pfds[i].revents) continue;
-      if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+      if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
         ssize_t n = read(pfds[i].fd, buf, sizeof buf);
         if (n > 0) {
           pkgSendFrame(cfd, kTags[i], buf, (uint32_t)n);
@@ -1666,6 +1692,7 @@ static void watchPkgService(void) {
       NSLog(@"pkgd: socket failed: %s", strerror(errno));
       return;
     }
+    fcntl(sfd, F_SETFD, FD_CLOEXEC);
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof addr);
     addr.sun_family = AF_UNIX;
@@ -1687,6 +1714,9 @@ static void watchPkgService(void) {
         if (errno == EINTR) continue;
         break;
       }
+      fcntl(cfd, F_SETFD, FD_CLOEXEC);
+      int nosigpipe = 1;
+      setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof nosigpipe);
       dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool { handlePkgClient(cfd); }
       });
@@ -1696,6 +1726,7 @@ static void watchPkgService(void) {
 }
 
 int main(int argc, char **argv) {
+  signal(SIGPIPE, SIG_IGN);
   if (argc == 3 && strcmp(argv[1], kOrientationHelper) == 0) {
     @autoreleasepool { return orientationLockHelper(argv[2]); }
   }

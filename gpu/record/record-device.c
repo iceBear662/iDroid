@@ -63,6 +63,7 @@ int main(int argc, char **argv) {
     r.magic = 0x56444749;
     if (rvg_graphics_device_mmio_read(d, RGFX_REG_MAGIC) != RGFX_MAGIC) {
         fprintf(stderr, "record-device: not the device\n");
+        rvg_graphics_device_release(d);
         return 1;
     }
     r.wire_version = rvg_graphics_device_mmio_read(d, RGFX_REG_VERSION);
@@ -76,6 +77,7 @@ int main(int argc, char **argv) {
     rvg_graphics_device_mmio_write_taking(d, RGFX_REG_STATUS, RGFX_STATUS_DRIVER_READY);
     if (rvg_graphics_device_mmio_read(d, RGFX_REG_STATUS) != RGFX_STATUS_DRIVER_READY) {
         fprintf(stderr, "record-device: the device did not take DRIVER_READY\n");
+        rvg_graphics_device_release(d);
         return 1;
     }
     r.taken = (uint64_t)rvg_graphics_device_mmio_read(d, RGFX_REG_DRIVER_FEATURES_HI) << 32 |
@@ -83,17 +85,26 @@ int main(int argc, char **argv) {
     r.device_info_size = sizeof(RgfxDeviceInfo);
     r.video_caps_size = sizeof(RgfxVideoCaps);
     const uint32_t bytes = r.device_info_size + r.video_caps_size;
-    if (!region || size != r.region_size || RGFX_DEVICE_INFO_OFFSET + bytes > size) {
+    if (!region || size != r.region_size || bytes > size || RGFX_DEVICE_INFO_OFFSET > size - bytes) {
         fprintf(stderr, "record-device: the region is %llu bytes, the register says %llu\n",
                 (unsigned long long)size, (unsigned long long)r.region_size);
+        rvg_graphics_device_release(d);
         return 1;
     }
     RgfxDeviceInfo info;
     memcpy(&info, region + RGFX_DEVICE_INFO_OFFSET, sizeof info);
     FILE *f = fopen(argv[1], "wb");
-    if (!f || fwrite(&r, sizeof r, 1, f) != 1 ||
-        fwrite(region + RGFX_DEVICE_INFO_OFFSET, bytes, 1, f) != 1 || fclose(f) != 0) {
+    if (!f) {
         fprintf(stderr, "record-device: cannot write %s\n", argv[1]);
+        rvg_graphics_device_release(d);
+        return 1;
+    }
+    int ok = fwrite(&r, sizeof r, 1, f) == 1 &&
+             fwrite(region + RGFX_DEVICE_INFO_OFFSET, bytes, 1, f) == 1;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) {
+        fprintf(stderr, "record-device: cannot write %s\n", argv[1]);
+        rvg_graphics_device_release(d);
         return 1;
     }
     printf("wire %u, region %llu MiB, features 0x%llx ext 0x%x, taken 0x%llx, device info "

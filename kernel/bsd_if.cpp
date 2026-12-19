@@ -473,7 +473,17 @@ Sys connection_info(int fd, uint64_t arg) {
   req.aux_type = req.aux_len = 0;
   auto address = [](sockaddr_storage& sa, socklen_t size, uint64_t ptr, uint32_t& len) {
     auto* bytes = reinterpret_cast<uint8_t*>(&sa);
-    uint8_t family = sa.ss_family == AF_INET ? 2 : 30;
+    const bool v6 = sa.ss_family == AF_INET6;
+    uint8_t family = v6 ? 30 : 2;
+    if (v6 && size >= sizeof(sockaddr_in6)) {
+      auto* sin6 = reinterpret_cast<sockaddr_in6*>(&sa);
+      const uint8_t* a6 = sin6->sin6_addr.s6_addr;
+      const bool link_scoped = (a6[0] == 0xfe && (a6[1] & 0xc0) == 0x80) ||
+                               (a6[0] == 0xff && ((a6[1] & 0x0f) == 0x01 || (a6[1] & 0x0f) == 0x02));
+      if (link_scoped && sin6->sin6_scope_id != 0) {
+        sin6->sin6_scope_id = net_host_ifindex_to_guest(sin6->sin6_scope_id);
+      }
+    }
     bytes[0] = static_cast<uint8_t>(size);
     bytes[1] = family;
     if (ptr && len && !copy_out(ptr, bytes, std::min(size, len))) return false;

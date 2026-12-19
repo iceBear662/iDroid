@@ -57,7 +57,8 @@ static void scale(uint8_t* dst, const uint8_t* src, int w, int h, int uv) {
 JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_VideoFrames_reduce(JNIEnv* env, jclass type,
     jobject dst, jobject y, jobject u, jobject v, jint w, jint h) {
   (void)type;
-  if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || w % 48 || h % 6) return JNI_FALSE;
+  if (!dst || !y || !u || !v || w <= 0 || h <= 0 || w > 4096 || h > 4096 || w % 48 || h % 6)
+    return JNI_FALSE;
   uint8_t* planeY = (*env)->GetDirectBufferAddress(env, y);
   uint8_t* planeU = (*env)->GetDirectBufferAddress(env, u);
   uint8_t* planeV = (*env)->GetDirectBufferAddress(env, v);
@@ -86,6 +87,7 @@ JNIEXPORT jobject JNICALL Java_dev_idroid_panel_VideoFrames_map(JNIEnv* e, jclas
 
 JNIEXPORT void JNICALL Java_dev_idroid_panel_VideoFrames_unmap(JNIEnv* e, jclass type, jobject data) {
   (void)type;
+  if (!data) return;
   void* p = (*e)->GetDirectBufferAddress(e, data);
   jlong bytes = (*e)->GetDirectBufferCapacity(e, data);
   if (p && bytes > 0) munmap(p, (size_t)bytes);

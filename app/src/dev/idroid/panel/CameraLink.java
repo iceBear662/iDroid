@@ -105,8 +105,13 @@ final class CameraLink implements Closeable {
         path = new File(Kernel.home(activity), "camera.sock");  // beside the root: where ikernel looks
         path.delete();
         bound = new LocalSocket(LocalSocket.SOCKET_STREAM);
-        bound.bind(new LocalSocketAddress(path.toString(), LocalSocketAddress.Namespace.FILESYSTEM));
-        listener = new LocalServerSocket(bound.getFileDescriptor());
+        try {
+            bound.bind(new LocalSocketAddress(path.toString(), LocalSocketAddress.Namespace.FILESYSTEM));
+            listener = new LocalServerSocket(bound.getFileDescriptor());
+        } catch (IOException | RuntimeException e) {
+            try { bound.close(); } catch (IOException close) { e.addSuppressed(close); }
+            throw e;
+        }
         thread.start();
         handler = new Handler(thread.getLooper());
         CameraManager manager = activity.getSystemService(CameraManager.class);
@@ -338,7 +343,7 @@ final class CameraLink implements Closeable {
         for (Size size : sizes) {
             int w = size.getWidth(), h = size.getHeight();
             long longSide = Math.max(w, h), shortSide = Math.min(w, h);
-            if (((w | h) & 1) != 0 || longSide > maxLongSide || shortSide > maxShortSide) continue;
+            if (w <= 0 || h <= 0 || ((w | h) & 1) != 0 || longSide > maxLongSide || shortSide > maxShortSide) continue;
             long area = (long) w * h;
             if (area < bestArea) {
                 best = size;
@@ -354,9 +359,9 @@ final class CameraLink implements Closeable {
         long bestUsable = 0, bestArea = Long.MAX_VALUE;
         for (Size size : sizes) {
             int w = size.getWidth(), h = size.getHeight();
-            long area = (long) w * h;
             long longSide = Math.max(w, h), shortSide = Math.min(w, h);
-            if (((w | h) & 1) != 0 || longSide > maxLongSide || shortSide > maxShortSide) continue;
+            if (w <= 0 || h <= 0 || ((w | h) & 1) != 0 || longSide > maxLongSide || shortSide > maxShortSide) continue;
+            long area = (long) w * h;
             long usable = Math.min(longSide, shortSide * 4 / 3) * Math.min(shortSide, longSide * 3 / 4);
             if (usable > bestUsable || (usable == bestUsable && area < bestArea)) {
                 best = size;
@@ -713,6 +718,11 @@ final class CameraLink implements Closeable {
             for (LocalSocket encoder : encoders) disconnect(encoder);
         }
         if (peer != null) disconnect(peer.socket);
+        java.io.FileDescriptor fd = bound.getFileDescriptor();
+        if (fd != null) {
+            try { android.system.Os.shutdown(fd, android.system.OsConstants.SHUT_RDWR); }
+            catch (android.system.ErrnoException ignored) {}
+        }
         try { listener.close(); } catch (IOException ignored) {}
         try { bound.close(); } catch (IOException ignored) {}
         path.delete();

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "codesign_parse.h"
@@ -278,16 +279,18 @@ inline bool normalize_guest_path(const char* in, char* out, size_t cap) {
     pos = end;
   }
 
-  auto map_root = [&](const char* from, size_t flen, const char* to) -> bool {
+  auto map_root = [&](const char* from, size_t flen, const char* to, bool* ok) -> bool {
     if (len >= flen && memcmp(tmp, from, flen) == 0 && (len == flen || tmp[flen] == '/')) {
       int n = snprintf(out, cap, "%s%s", to, tmp + flen);
-      return n > 0 && static_cast<size_t>(n) < cap;
+      *ok = (n > 0 && static_cast<size_t>(n) < cap);
+      return true;
     }
     return false;
   };
-  if (map_root("/var", 4, "/private/var")) return true;
-  if (map_root("/tmp", 4, "/private/tmp")) return true;
-  if (map_root("/etc", 4, "/private/etc")) return true;
+  bool mapped_ok = false;
+  if (map_root("/var", 4, "/private/var", &mapped_ok)) return mapped_ok;
+  if (map_root("/tmp", 4, "/private/tmp", &mapped_ok)) return mapped_ok;
+  if (map_root("/etc", 4, "/private/etc", &mapped_ok)) return mapped_ok;
   if (len + 1 > cap) return false;
   memcpy(out, tmp, len + 1);
   return true;
@@ -421,7 +424,16 @@ inline bool is_protected_keychain_path(const char* canonical_guest_path) {
 // cannot normalize to any app Data container or /private/var/{Keychains,keybags}.
 inline bool is_potentially_protected_path(const char* p) {
   if (!p || p[0] != '/') return false;
-  if (p[1] == '/' || strstr(p, "/..") != nullptr) return true;
+  for (const char* s = p; *s; ++s) {
+    if (*s == '/') {
+      const char next = s[1];
+      if (next == '/') return true;
+      if (next == '.') {
+        if (s[2] == '\0' || s[2] == '/') return true;
+        if (s[2] == '.' && (s[3] == '\0' || s[3] == '/')) return true;
+      }
+    }
+  }
   if (strncmp(p, "/private/var/mobile/Containers/Data/Application/", 48) == 0) return true;
   if (strncmp(p, "/private/var/containers/Data/Application/", 41) == 0) return true;
   if (strncmp(p, "/Users/", 7) == 0) return true;

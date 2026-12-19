@@ -67,8 +67,9 @@ static void serveClipboard(void) {
         label.text = status == 1 ? (send ? @"Android → iOS  ✓" : @"iOS → Android  ✓") : @"No text";
       });
       buf[0] = status;
-      write(reply, buf, size);
-      memset(storage, 0, sizeof storage);
+      while (write(reply, buf, size) < 0 && errno == EINTR) {}
+      volatile uint8_t *wipe = storage;
+      for (size_t i = 0; i < sizeof storage; ++i) wipe[i] = 0;
       close(reply);
     }
     close(fd);

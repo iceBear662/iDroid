@@ -3,8 +3,10 @@
 #include "identity.h"
 
 #include <fcntl.h>
+#include <sched.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdio>
 #include <initializer_list>
 #include <cstdlib>
@@ -16,7 +18,7 @@ namespace idroid::identity {
 namespace {
 
 Identity g_id;
-bool g_loaded = false;
+std::atomic<uint8_t> g_load_state{0};  // 0 = unloaded, 1 = loading, 2 = loaded
 unsigned g_scale = 3;
 
 void set(char* dst, size_t cap, const char* v) { snprintf(dst, cap, "%s", v); }
@@ -35,19 +37,15 @@ void apply(const char* k, const char* v) {
   else if (!strcmp(k, "panel_ppi")) g_id.panel_ppi = static_cast<uint32_t>(atoi(v));
 }
 
-}  // namespace
-
-const Identity& get() {
-  if (g_loaded) return g_id;
-  g_loaded = true;
+void load_identity() {
   char hp[path::kMax];
-  if (path::resolve("/System/Library/Caches/idroid/identity", true, hp) != 0) return g_id;
+  if (path::resolve("/System/Library/Caches/idroid/identity", true, hp) != 0) return;
   int fd = open(hp, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return g_id;
+  if (fd < 0) return;
   char buf[2048];
   ssize_t n = read(fd, buf, sizeof buf - 1);
   close(fd);
-  if (n <= 0) return g_id;
+  if (n <= 0) return;
   buf[n] = 0;
   for (char* line = buf; line && *line;) {
     char* nl = strchr(line, '\n');
@@ -61,6 +59,19 @@ const Identity& get() {
   if (!g_id.panel_width || !g_id.panel_height || !g_id.panel_ppi) {
     Identity phone;
     g_id.panel_width = phone.panel_width, g_id.panel_height = phone.panel_height, g_id.panel_ppi = phone.panel_ppi;
+  }
+}
+
+}  // namespace
+
+const Identity& get() {
+  if (g_load_state.load(std::memory_order_acquire) == 2) return g_id;
+  uint8_t expected = 0;
+  if (g_load_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+    load_identity();
+    g_load_state.store(2, std::memory_order_release);
+  } else {
+    while (g_load_state.load(std::memory_order_acquire) != 2) sched_yield();
   }
   return g_id;
 }

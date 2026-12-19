@@ -82,6 +82,9 @@ func sileoCmd(args []string) error {
 // sileoTar writes the archive of /private/var/jb made of the downloads in dir. Nothing is
 // written before both files are known to be the ones sileoInputs names.
 func sileoTar(dir string, inputs []sileoInput, w io.Writer) error {
+	if len(inputs) < 2 {
+		return errors.New("missing sileo inputs")
+	}
 	for _, in := range inputs {
 		if err := sileoVerify(filepath.Join(dir, in.name), in); err != nil {
 			return err
@@ -121,10 +124,11 @@ func sileoTar(dir string, inputs []sileoInput, w io.Writer) error {
 		return fmt.Errorf("%s: %w", inputs[0].name, err)
 	}
 
-	dr, err := decompressed(data.name, data.body)
+	dr, closeData, err := decompressed(data.name, data.body)
 	if err != nil {
 		return err
 	}
+	defer closeData()
 	files, err := copyJB(tw, tar.NewReader(dr), nil)
 	if err != nil {
 		return fmt.Errorf("%s: %w", inputs[1].name, err)
@@ -311,27 +315,37 @@ func debMembers(path string) (control, data debMember, err error) {
 	return control, data, nil
 }
 
-func decompressed(name string, body []byte) (io.Reader, error) {
+func decompressed(name string, body []byte) (io.Reader, func(), error) {
 	r := bytes.NewReader(body)
 	switch filepath.Ext(name) {
 	case ".tar":
-		return r, nil
+		return r, func() {}, nil
 	case ".xz":
-		return xz.NewReader(r)
+		xr, err := xz.NewReader(r)
+		return xr, func() {}, err
 	case ".gz":
-		return gzip.NewReader(r)
+		gr, err := gzip.NewReader(r)
+		if err != nil {
+			return nil, nil, err
+		}
+		return gr, func() { gr.Close() }, nil
 	case ".zst":
-		return zstd.NewReader(r)
+		zr, err := zstd.NewReader(r)
+		if err != nil {
+			return nil, nil, err
+		}
+		return zr, func() { zr.Close() }, nil
 	}
-	return nil, fmt.Errorf("%s: compression not known", name)
+	return nil, nil, fmt.Errorf("%s: compression not known", name)
 }
 
 // debControl is the package's stanza for dpkg's status database: its control file, as installed.
 func debControl(control debMember) (string, error) {
-	r, err := decompressed(control.name, control.body)
+	r, closeControl, err := decompressed(control.name, control.body)
 	if err != nil {
 		return "", err
 	}
+	defer closeControl()
 	tr := tar.NewReader(r)
 	for {
 		h, err := tr.Next()

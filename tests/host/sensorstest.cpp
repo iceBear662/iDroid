@@ -5,6 +5,7 @@
 // age is counted from when Android made the fix (CLOCK_BOOTTIME), a fix from the future
 // counting as made now.
 #include <atomic>
+#include <cmath>
 #include <cstdarg>
 #include <cstring>
 #include <cstdio>
@@ -129,6 +130,11 @@ int main(int argc, char** argv) {
   sensors::Report bad = report(91, boottime_ns());
   sensors::report_location(bad);
   check(!sensors::location(&f, &generation, &age), "a latitude past 90 is dropped");
+
+  sensors::Report inf_acc = report(10, boottime_ns());
+  inf_acc.fix.horizontal_accuracy = INFINITY;
+  sensors::report_location(inf_acc);
+  check(!sensors::location(&f, &generation, &age), "an infinite horizontal accuracy is dropped");
 
   const int64_t now = boottime_ns();
   sensors::report_location(report(10, now - 30 * 1000000000LL));

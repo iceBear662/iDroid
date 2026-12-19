@@ -245,13 +245,27 @@ type decryptedSegment struct {
 	done   chan struct{}
 }
 
+func readExactAt(r io.ReaderAt, p []byte, off int64) error {
+	n, err := r.ReadAt(p, off)
+	if n != len(p) {
+		if err != nil {
+			return err
+		}
+		return io.ErrUnexpectedEOF
+	}
+	if err != nil && err != io.EOF {
+		return err
+	}
+	return nil
+}
+
 func (d *segmentDecoder) decrypt(r io.ReaderAt, job decryptSegment, compression compressionType, checksum checksumType) ([]byte, error) {
 	size := int(job.header.CompressedSize)
 	if cap(d.data) < size {
 		d.data = make([]byte, size)
 	}
 	data := d.data[:size]
-	if _, err := r.ReadAt(data, job.input); err != nil {
+	if err := readExactAt(r, data, job.input); err != nil {
 		return nil, fmt.Errorf("failed to read segment data: %w", err)
 	}
 	var keyInfo [len(SegmentKeyInfo) + 4]byte
@@ -359,7 +373,7 @@ func verifyPadding(ctx context.Context, r io.ReaderAt, offset, size int64, mainK
 			return err
 		}
 		n := min(size, int64(len(buf)))
-		if _, err := r.ReadAt(buf[:n], offset); err != nil {
+		if err := readExactAt(r, buf[:n], offset); err != nil {
 			return fmt.Errorf("failed to read padding data: %w", err)
 		}
 		mac.Write(buf[:n])
@@ -391,7 +405,7 @@ func walkSegments(ctx context.Context, r io.ReaderAt, offset, archiveSize int64,
 		if offset > archiveSize-int64(len(clusterHeader)) {
 			return 0, clusterMAC, fmt.Errorf("failed to read cluster %d header: %w", cluster, io.ErrUnexpectedEOF)
 		}
-		if _, err := r.ReadAt(clusterHeader, offset); err != nil {
+		if err := readExactAt(r, clusterHeader, offset); err != nil {
 			return 0, clusterMAC, fmt.Errorf("failed to read cluster %d header: %w", cluster, err)
 		}
 		headers, macs := clusterHeader[:headersSize], clusterHeader[headersSize:]
@@ -656,7 +670,7 @@ func decrypt(in, out string, symmetricKey []byte) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to get output file info: %v", err)
 	}
-	if int(finfo.Size()) != int(rootHdr.FileSize) {
+	if finfo.Size() < 0 || uint64(finfo.Size()) != rootHdr.FileSize {
 		return "", fmt.Errorf("invalid file size: %d; expected %d", finfo.Size(), rootHdr.FileSize)
 	}
 

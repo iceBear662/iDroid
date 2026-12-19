@@ -9,6 +9,7 @@
 #include <sched.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -85,7 +86,7 @@ inline int resolve_policy_freqs(int ncpu, const RawPolicy* raw, int nraw, Policy
 }
 
 inline Info g_info;
-inline bool g_initialized = false;
+inline std::atomic<uint8_t> g_init_state{0};  // 0=uninit, 1=loading, 2=ready
 
 inline void parse_cpu_list(const char* s, cpu_set_t* out, int* count) {
   const char* p = s;
@@ -204,8 +205,12 @@ inline Info classify(int ncpu, const Policy* policies, int npol, const cpu_set_t
 }
 
 inline void init() {
-  if (g_initialized) return;
-  g_initialized = true;
+  uint8_t expected = 0;
+  if (!g_init_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+    while (g_init_state.load(std::memory_order_acquire) == 1) sched_yield();
+    return;
+  }
 
   int ncpu = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
   if (ncpu < 1) ncpu = 1;
@@ -286,6 +291,7 @@ inline void init() {
   const int npol = resolve_policy_freqs(ncpu, raw, nraw, policies, 16);
 
   g_info = classify(ncpu, policies, npol, online_count > 0 ? &online_mask : nullptr);
+  g_init_state.store(2, std::memory_order_release);
   if (g_info.heterogeneous) {
     logf("ikernel: cpu_topo: %d CPUs (%d P, %d E)", g_info.total, g_info.p_cpus, g_info.e_cpus);
   } else {
@@ -294,7 +300,7 @@ inline void init() {
 }
 
 inline const Info& info() {
-  if (!g_initialized) init();
+  if (g_init_state.load(std::memory_order_acquire) != 2) init();
   return g_info;
 }
 

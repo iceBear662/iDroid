@@ -76,8 +76,15 @@ func unpackMacApps(home, name string) error {
 	// the lock even if its deferred cleanup never runs. Lock the parent
 	// since publishing the staged directory moves it out of the way.
 	defer unix.Close(dir)
-	if err := unix.Flock(dir, unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return err
+	for {
+		err := unix.Flock(dir, unix.LOCK_EX|unix.LOCK_NB)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		break
 	}
 	dir, err = unix.Openat(dir, "root", dirFlags, 0)
 	if err != nil {
@@ -157,7 +164,7 @@ func appImage(file io.ReaderAt, size int64) (appVolume, error) {
 	if size < 512 {
 		return nil, io.ErrUnexpectedEOF
 	}
-	if _, err := file.ReadAt(trailer[:], size-512); err != nil {
+	if err := readExactAt(file, trailer[:], size-512); err != nil {
 		return nil, err
 	}
 	if string(trailer[:4]) != "koly" {
@@ -437,7 +444,7 @@ func (w *appWriter) write(v appVolume, item apfs.Entry, name string, depth int) 
 			return errDMGFormat
 		}
 		target := w.buf[:fork.size]
-		if _, err := fork.ReadAt(target, 0); err != nil {
+		if err := readExactAt(fork, target, 0); err != nil {
 			return err
 		}
 		if target[0] == '/' || !utf8.Valid(target) {

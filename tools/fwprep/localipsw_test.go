@@ -6,6 +6,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"io"
+	"math"
+	"path/filepath"
 	"testing"
 )
 
@@ -72,5 +74,24 @@ func testLocalIPSW(t *testing.T, localMembers []ipswMember) {
 		if _, e = parseLocalIPSW(bytes.NewReader(bad), int64(len(bad)), localMembers); e == nil {
 			t.Fatal("invalid archive accepted")
 		}
+	}
+}
+
+func TestLocalIPSWGuardrails(t *testing.T) {
+	if _, err := parseLocalIPSW(bytes.NewReader(nil), 0, nil); err == nil {
+		t.Fatal("empty member list accepted")
+	}
+	a := &localIPSW{members: map[string]*zip.File{}, tree_: "missing"}
+	if _, err := a.tree(); err == nil {
+		t.Fatal("missing tree member accepted")
+	}
+	oversized := &zip.File{FileHeader: zip.FileHeader{Name: "big", UncompressedSize64: math.MaxInt64}}
+	a.members["big"] = oversized
+	a.tree_ = "big"
+	if err := a.extractFile("big", filepath.Join(t.TempDir(), "out")); err == nil {
+		t.Fatal("oversized extractFile accepted")
+	}
+	if _, err := a.tree(); err == nil {
+		t.Fatal("oversized tree accepted")
 	}
 }

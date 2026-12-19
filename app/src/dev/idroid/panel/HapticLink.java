@@ -120,24 +120,39 @@ final class HapticLink implements Closeable {
      *  a boot that never reaches the guard from pinning this thread on the connection. */
     private void play(FileDescriptor fd) throws ErrnoException {
         HapticDetector detector = null;
-        long deadline = System.currentTimeMillis() + 30_000;
+        long deadline = SystemClock.uptimeMillis() + 30_000;
         byte[] record = new byte[1 << 14];  // an IO cycle is 256 samples, 4096 at most
         StructPollfd poll = new StructPollfd();
         poll.fd = fd;
         poll.events = (short) OsConstants.POLLIN;
+        StructPollfd[] polls = new StructPollfd[] {poll};
         try {
             while (!closed) {
                 if (detector == null) {
                     if (HomeReady.isSince(app, STARTED_MS))
                         detector = new HapticDetector(RATE, sink);
-                    else if (System.currentTimeMillis() > deadline) return;
+                    else if (SystemClock.uptimeMillis() > deadline) return;
                 }
                 int timeout = detector != null ? (detector.active() ? STOPPED_MS : -1) : 200;
-                if (Os.poll(new StructPollfd[] {poll}, timeout) == 0) {
+                int ready;
+                try {
+                    poll.revents = 0;
+                    ready = Os.poll(polls, timeout);
+                } catch (ErrnoException e) {
+                    if (e.errno == OsConstants.EINTR) continue;
+                    throw e;
+                }
+                if (ready == 0) {
                     if (detector != null) detector.end();
                     continue;
                 }
-                int n = Os.read(fd, record, 0, record.length);
+                int n;
+                try {
+                    n = Os.read(fd, record, 0, record.length);
+                } catch (ErrnoException e) {
+                    if (e.errno == OsConstants.EINTR) continue;
+                    throw e;
+                }
                 if (n <= 0) return;
                 // A record read while the guard was still closed may already postdate
                 // readiness (the poll above spanned it): start detection on it instead

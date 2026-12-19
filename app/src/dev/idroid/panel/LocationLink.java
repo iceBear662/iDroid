@@ -96,12 +96,12 @@ final class LocationLink {
             public void onProviderDisabled(String provider) {}
         };
         boolean any = false;
+        Location best = null;
         try {
             // The fused provider (Android 12) is GPS and the networks together; else each.
             String[] providers = Build.VERSION.SDK_INT >= 31 && lm.hasProvider(LocationManager.FUSED_PROVIDER)
                     ? new String[] {LocationManager.FUSED_PROVIDER}
                     : new String[] {LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER};
-            Location best = null;
             for (String p : providers) {
                 if (!lm.getAllProviders().contains(p)) continue;
                 lm.requestLocationUpdates(p, INTERVAL_MS, 0f, l, Looper.getMainLooper());
@@ -112,18 +112,22 @@ final class LocationLink {
                 if (known != null && (best == null || known.getElapsedRealtimeNanos() > best.getElapsedRealtimeNanos()))
                     best = known;
             }
-            if (best != null) send(app, best);  // something at once, until the first fresh fix
         } catch (SecurityException | IllegalArgumentException e) {
             Log.w(TAG, "no location updates", e);
         }
         if (any) listener = l;
+        if (best != null) send(app, best);  // something at once, until the first fresh fix
     }
 
     static synchronized void stop(Context c) {
         if (listener == null) return;
         LocationManager lm = c.getApplicationContext().getSystemService(LocationManager.class);
-        if (lm != null) lm.removeUpdates(listener);
-        listener = null;
+        try {
+            if (lm != null) lm.removeUpdates(listener);
+        } catch (RuntimeException ignored) {
+        } finally {
+            listener = null;
+        }
     }
 
     private static void send(Context app, Location loc) {
@@ -132,11 +136,16 @@ final class LocationLink {
         b.putInt(MAGIC);
         b.putDouble(loc.getLatitude());
         b.putDouble(loc.getLongitude());
-        b.putFloat(loc.hasAltitude() ? (float) loc.getAltitude() : Float.NaN);
-        b.putFloat(loc.hasAccuracy() && loc.getAccuracy() > 0 ? loc.getAccuracy() : 65f);
-        b.putFloat(Build.VERSION.SDK_INT >= 26 && loc.hasVerticalAccuracy() ? loc.getVerticalAccuracyMeters() : -1f);
-        b.putFloat(loc.hasSpeed() ? loc.getSpeed() : -1f);
-        b.putFloat(loc.hasBearing() ? loc.getBearing() : -1f);
+        float alt = loc.hasAltitude() ? (float) loc.getAltitude() : Float.NaN;
+        b.putFloat(Float.isFinite(alt) ? alt : Float.NaN);
+        float acc = loc.hasAccuracy() ? loc.getAccuracy() : -1f;
+        b.putFloat(Float.isFinite(acc) && acc > 0 ? acc : 65f);
+        float vacc = Build.VERSION.SDK_INT >= 26 && loc.hasVerticalAccuracy() ? loc.getVerticalAccuracyMeters() : -1f;
+        b.putFloat(Float.isFinite(vacc) && vacc >= 0 ? vacc : -1f);
+        float speed = loc.hasSpeed() ? loc.getSpeed() : -1f;
+        b.putFloat(Float.isFinite(speed) && speed >= 0 ? speed : -1f);
+        float bearing = loc.hasBearing() ? loc.getBearing() : -1f;
+        b.putFloat(Float.isFinite(bearing) && bearing >= 0 ? bearing : -1f);
         // When the fix was made (CLOCK_BOOTTIME, ikernel's clock too): a last known fix, or
         // one replayed to a system booted later, keeps its true age.
         b.putLong(loc.getElapsedRealtimeNanos());

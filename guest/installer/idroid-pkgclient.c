@@ -37,6 +37,7 @@ static int write_all(int fd, const void *buf, size_t len) {
       if (errno == EINTR) continue;
       return -1;
     }
+    if (n == 0) return -1;
     p += (size_t)n;
     len -= (size_t)n;
   }
@@ -169,6 +170,7 @@ static int verify_caller(char *self_real, size_t self_cap, int *out_direct_helpe
 }
 
 int main(int argc, char **argv) {
+  signal(SIGPIPE, SIG_IGN);
   char self_real[PATH_MAX];
   int direct_helper = 0;
   int auth = verify_caller(self_real, sizeof self_real, &direct_helper);
@@ -186,17 +188,23 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  int has_fd5 = (fcntl(5, F_GETFD) != -1);
+  int has_fd6 = (fcntl(6, F_GETFD) != -1);
+
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0) {
     perror("idroid-pkgclient: socket");
     return 1;
   }
+  int nosigpipe = 1;
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof nosigpipe);
 
   struct sockaddr_un addr;
   memset(&addr, 0, sizeof addr);
   addr.sun_family = AF_UNIX;
   snprintf(addr.sun_path, sizeof addr.sun_path, "%s", kPkgSock);
-  if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+  while (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+    if (errno == EINTR) continue;
     perror("idroid-pkgclient: connect");
     close(fd);
     return 1;
@@ -222,9 +230,6 @@ int main(int argc, char **argv) {
     }
   }
   shutdown(fd, SHUT_WR);
-
-  int has_fd5 = (fcntl(5, F_GETFD) != -1);
-  int has_fd6 = (fcntl(6, F_GETFD) != -1);
 
   int exit_code = 1;
   uint8_t buf[4096];

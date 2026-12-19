@@ -130,10 +130,23 @@ class DisplayOut {
     hidden_ = true;
     if (link_ < 0 || !showing_) return;
     DisplayPacket p = {kDisplayFrame, 0, 0, 0, 0};
-    if (send(link_, &p, sizeof p, MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof p)) shutdown(link_, SHUT_RDWR);
+    if (send_retry(link_, &p, sizeof p) != static_cast<ssize_t>(sizeof p)) shutdown(link_, SHUT_RDWR);
   }
 
  private:
+  static ssize_t send_retry(int fd, const void* buf, size_t len) {
+    ssize_t n;
+    do n = send(fd, buf, len, MSG_NOSIGNAL);
+    while (n < 0 && errno == EINTR);
+    return n;
+  }
+
+  static ssize_t sendmsg_retry(int fd, const msghdr* msg) {
+    ssize_t n;
+    do n = sendmsg(fd, msg, MSG_NOSIGNAL);
+    while (n < 0 && errno == EINTR);
+    return n;
+  }
   // 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images
   // in flight at once (app/jni/display.c caches up to kBuffers = 16).
   static constexpr int32_t kImages = 8;
@@ -195,6 +208,7 @@ class DisplayOut {
         held_.clear();  // AImageReader_delete also deletes each acquired image.
         retired_ = false;
         sync_gate_locked();
+        image_released_.notify_all();
       }
       drop = take_fallback_buffers_locked(discard);
     }
@@ -338,7 +352,7 @@ class DisplayOut {
       AHardwareBuffer_describe(buffer, &d);
       DisplayPacket p = {kDisplayBuffer, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), d.width,
                          d.height};
-      ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p) &&
+      ok = send_retry(link_, &p, sizeof p) == static_cast<ssize_t>(sizeof p) &&
            AHardwareBuffer_sendHandleToUnixSocket(buffer, link_) == 0;
       if (ok) sent_.insert(id);
     }
@@ -352,7 +366,7 @@ class DisplayOut {
     if (ok && not_before_ns && paces_frames_) {
       DisplayPacket p = {kDisplayFrameTime, seq, static_cast<uint32_t>(not_before_ns),
                          static_cast<uint32_t>(not_before_ns >> 32), 0};
-      ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
+      ok = send_retry(link_, &p, sizeof p) == static_cast<ssize_t>(sizeof p);
     }
     if (ok) {
       DisplayPacket p = {kDisplayFrame, static_cast<uint32_t>(id), static_cast<uint32_t>(id >> 32), seq,
@@ -375,7 +389,7 @@ class DisplayOut {
         memcpy(CMSG_DATA(cm), &fence, sizeof(int));
       }
       if (awaited && sure && (feedback_ & idroid::gpulink::kTransit)) sent_ns = mono_ns();
-      ok = sendmsg(link_, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
+      ok = sendmsg_retry(link_, &msg) == static_cast<ssize_t>(sizeof p);
     }
     if (!ok) {
       // An IDBF header may have arrived without its handle. Restart the packet stream.
@@ -491,6 +505,7 @@ class DisplayOut {
         size_t descriptors = 0;
         for (cmsghdr* c = n > 0 ? CMSG_FIRSTHDR(&msg) : nullptr; c; c = CMSG_NXTHDR(&msg, c)) {
           if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+          if (c->cmsg_len < CMSG_LEN(0)) continue;
           const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
           descriptors += count;
           for (size_t i = 0; i < count; ++i) {
@@ -582,7 +597,7 @@ class DisplayOut {
         // Keep unresolved images acquired while this producer still owns the queue.
         retired = retired_ = !held_.empty();
         sync_gate_locked();
-        image_released_.notify_one();
+        image_released_.notify_all();
       }
       release_buffers(drop);
       close(socket_fd);

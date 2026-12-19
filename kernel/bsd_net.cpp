@@ -199,10 +199,25 @@ struct SocketMeta {
 std::mutex g_meta_lock;
 std::vector<std::shared_ptr<SocketMeta>> g_fd_meta;
 std::atomic<bool> g_has_meta{false};
+std::atomic<bool> g_has_icmp{false};
+std::atomic<bool> g_has_recv_cmsg{false};
+std::atomic<uint64_t> g_meta_bits[kInertBits / 64];
+
+bool has_meta_bit(int fd) {
+  return fd >= 0 && fd < kInertBits &&
+         (g_meta_bits[fd >> 6].load(std::memory_order_acquire) & (1ull << (fd & 63))) != 0;
+}
+
+void set_meta_bit(int fd, bool v) {
+  if (fd < 0 || fd >= kInertBits) return;
+  const uint64_t bit = 1ull << (fd & 63);
+  if (v) g_meta_bits[fd >> 6].fetch_or(bit, std::memory_order_release);
+  else g_meta_bits[fd >> 6].fetch_and(~bit, std::memory_order_release);
+}
 
 std::shared_ptr<SocketMeta> socket_meta(int fd, bool create) {
   if (fd < 0 || fd >= kInertBits) return nullptr;
-  if (!create && !g_has_meta.load(std::memory_order_acquire)) return nullptr;
+  if (!create && !has_meta_bit(fd)) return nullptr;
   std::lock_guard<std::mutex> hold(g_meta_lock);
   if (static_cast<size_t>(fd) >= g_fd_meta.size()) {
     if (!create) return nullptr;
@@ -210,6 +225,7 @@ std::shared_ptr<SocketMeta> socket_meta(int fd, bool create) {
   }
   if (!g_fd_meta[fd] && create) {
     g_fd_meta[fd] = std::make_shared<SocketMeta>();
+    set_meta_bit(fd, true);
     g_has_meta.store(true, std::memory_order_release);
   }
   return g_fd_meta[fd];
@@ -217,7 +233,7 @@ std::shared_ptr<SocketMeta> socket_meta(int fd, bool create) {
 
 std::shared_ptr<SocketMeta> meta_install_fresh(int fd, bool create) {
   if (fd < 0 || fd >= kInertBits) return nullptr;
-  if (!create && !g_has_meta.load(std::memory_order_acquire)) return nullptr;
+  if (!create && !has_meta_bit(fd)) return nullptr;
   std::lock_guard<std::mutex> hold(g_meta_lock);
   if (static_cast<size_t>(fd) >= g_fd_meta.size()) {
     if (!create) return nullptr;
@@ -226,17 +242,20 @@ std::shared_ptr<SocketMeta> meta_install_fresh(int fd, bool create) {
   if (create) {
     auto m = std::make_shared<SocketMeta>();
     g_fd_meta[fd] = m;
+    set_meta_bit(fd, true);
     g_has_meta.store(true, std::memory_order_release);
     return m;
   }
   g_fd_meta[fd].reset();
+  set_meta_bit(fd, false);
   return nullptr;
 }
 
 void meta_close(int fd) {
-  if (!g_has_meta.load(std::memory_order_acquire) || fd < 0) return;
+  if (!has_meta_bit(fd)) return;
   std::lock_guard<std::mutex> hold(g_meta_lock);
   if (static_cast<size_t>(fd) < g_fd_meta.size()) g_fd_meta[fd].reset();
+  set_meta_bit(fd, false);
 }
 
 void meta_duplicate(int from, int to) {
@@ -248,15 +267,19 @@ void meta_duplicate(int from, int to) {
     g_fd_meta[from] = std::make_shared<SocketMeta>();
   }
   g_fd_meta[to] = g_fd_meta[from];
+  set_meta_bit(from, true);
+  set_meta_bit(to, true);
   g_has_meta.store(true, std::memory_order_release);
 }
 
 bool is_icmp_v4_fd(int fd) {
+  if (!g_has_icmp.load(std::memory_order_acquire)) return false;
   auto m = socket_meta(fd, false);
   return m && m->is_icmp_v4.load(std::memory_order_acquire);
 }
 
 bool is_icmp_v6_fd(int fd) {
+  if (!g_has_icmp.load(std::memory_order_acquire)) return false;
   auto m = socket_meta(fd, false);
   return m && m->is_icmp_v6.load(std::memory_order_acquire);
 }
@@ -271,14 +294,19 @@ bool icmp_get_hdrincl(int fd) {
 }
 
 uint8_t get_recv_cmsg_mask(int fd) {
+  if (!g_has_recv_cmsg.load(std::memory_order_acquire)) return 0;
   auto m = socket_meta(fd, false);
-  return m ? m->recv_cmsg_mask.load(std::memory_order_relaxed) : 0;
+  return m ? m->recv_cmsg_mask.load(std::memory_order_acquire) : 0;
 }
 
 void set_recv_cmsg_bit(int fd, uint8_t bit, bool on) {
   if (auto m = socket_meta(fd, true)) {
-    if (on) m->recv_cmsg_mask.fetch_or(bit, std::memory_order_relaxed);
-    else m->recv_cmsg_mask.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_relaxed);
+    if (on) {
+      m->recv_cmsg_mask.fetch_or(bit, std::memory_order_release);
+      g_has_recv_cmsg.store(true, std::memory_order_release);
+    } else {
+      m->recv_cmsg_mask.fetch_and(static_cast<uint8_t>(~bit), std::memory_order_release);
+    }
   }
 }
 
@@ -871,10 +899,24 @@ ssize_t icmp_recv_packet(int fd, uint8_t* dst_buf, size_t dst_cap, int flags,
   return static_cast<ssize_t>(std::min<size_t>(dst_cap, 20 + cap_icmp_len));
 }
 
+// Cache the active non-loopback host interface index across packet cmsg
+// translations for up to 2 s (1 s when none is found), invalidated immediately
+// when NECP observes a route change or across fork/exec resets.
+std::atomic<uint64_t> g_host_ifindex_cache{0};
+
 // Resolve the active non-loopback host interface backing guest en0 (index 4).
 // Prefers non-point-to-point broadcast/multicast interfaces (wlan0/eth0) so link-local IPv6
 // and multicast traffic on en0 are not misrouted to a point-to-point TUN overlay.
 uint32_t default_host_ifindex() {
+  uint32_t tag = static_cast<uint32_t>(commpage::absolute_time() / commpage::kFrequency) + 1u;
+  if (tag == 0) tag = 1u;
+  const uint64_t cached = g_host_ifindex_cache.load(std::memory_order_relaxed);
+  const uint32_t cached_tag = static_cast<uint32_t>(cached >> 32);
+  if (cached_tag != 0) {
+    const uint32_t cached_idx = static_cast<uint32_t>(cached);
+    const uint32_t ttl_s = cached_idx > 1 ? 2u : 1u;
+    if (static_cast<uint32_t>(tag - cached_tag) <= ttl_s) return cached_idx;
+  }
   uint32_t best = 0, fallback_p2p = 0;
   const uint32_t src4 = net_ipv4_source();
   ifaddrs* list = nullptr;
@@ -956,8 +998,9 @@ uint32_t default_host_ifindex() {
     }
     freeifaddrs(list);
   }
-  if (best > 1) return best;
-  return fallback_p2p > 1 ? fallback_p2p : 0;
+  const uint32_t resolved = best > 1 ? best : (fallback_p2p > 1 ? fallback_p2p : 0);
+  g_host_ifindex_cache.store((static_cast<uint64_t>(tag) << 32) | resolved, std::memory_order_relaxed);
+  return resolved;
 }
 
 // Bijection swapping guest en0 (4) and the active host interface so en0 resolves to a real
@@ -2454,8 +2497,10 @@ Sys open_socket(int domain, int type, int protocol) {
       setsockopt(fd, IPPROTO_IP, IP_RECVERR, &one, sizeof one);
       set_inert_ctl(fd, false);
       set_local_dgram(fd, false);
-      if (auto m = meta_install_fresh(fd, true))
+      if (auto m = meta_install_fresh(fd, true)) {
         m->is_icmp_v4.store(true, std::memory_order_release);
+        g_has_icmp.store(true, std::memory_order_release);
+      }
     }
     return host(fd);
   }
@@ -2464,8 +2509,10 @@ Sys open_socket(int domain, int type, int protocol) {
     if (fd >= 0) {
       set_inert_ctl(fd, false);
       set_local_dgram(fd, false);
-      if (auto m = meta_install_fresh(fd, true))
+      if (auto m = meta_install_fresh(fd, true)) {
         m->is_icmp_v6.store(true, std::memory_order_release);
+        g_has_icmp.store(true, std::memory_order_release);
+      }
     }
     return host(fd);
   }
@@ -3664,6 +3711,7 @@ void refresh_route() {
     generation = std::max(generation, state.generation + different);
   }
   if (!changed) return;
+  g_host_ifindex_cache.store(0, std::memory_order_relaxed);
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
@@ -4176,6 +4224,7 @@ void necp_after_fork() { g_meta_lock.unlock(); g_ctl_lock.unlock(); g_necp_lock.
 // XNU necp_open sets FP_CLOFORK and FP_CLOEXEC. A plain duplicate clears
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
 void necp_reset(NecpReset how) {
+  g_host_ifindex_cache.store(0, std::memory_order_relaxed);
   if (how != NecpReset::Exec) {
     for (auto& w : g_local_dgram_state) w.store(0, std::memory_order_relaxed);
   } else {
@@ -4192,11 +4241,27 @@ void necp_reset(NecpReset how) {
   }
   if (how == NecpReset::Exec && g_has_meta.load(std::memory_order_acquire)) {
     std::lock_guard<std::mutex> hold(g_meta_lock);
+    bool any_meta = false, any_icmp = false, any_cmsg = false;
     for (size_t i = 0; i < g_fd_meta.size(); ++i) {
       if (!g_fd_meta[i]) continue;
       int fl = fcntl(static_cast<int>(i), F_GETFD);
-      if (fl < 0 || (fl & FD_CLOEXEC)) g_fd_meta[i].reset();
+      if (fl < 0 || (fl & FD_CLOEXEC)) {
+        g_fd_meta[i].reset();
+        set_meta_bit(static_cast<int>(i), false);
+      } else {
+        any_meta = true;
+        if (g_fd_meta[i]->is_icmp_v4.load(std::memory_order_relaxed) ||
+            g_fd_meta[i]->is_icmp_v6.load(std::memory_order_relaxed)) {
+          any_icmp = true;
+        }
+        if (g_fd_meta[i]->recv_cmsg_mask.load(std::memory_order_relaxed) != 0) {
+          any_cmsg = true;
+        }
+      }
     }
+    g_has_meta.store(any_meta, std::memory_order_release);
+    g_has_icmp.store(any_icmp, std::memory_order_release);
+    g_has_recv_cmsg.store(any_cmsg, std::memory_order_release);
   }
   {
     std::lock_guard<std::mutex> lock(g_ctl_lock);
@@ -4445,8 +4510,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       int e = dst.read(ep.dst, ep.dst_len);
       // WebKit retries QUIC path migration indefinitely without NECP flow
       // registrations. Let its TCP candidate win before it starts migrating.
-      if (!e && dst.storage.ss_family == AF_INET &&
-          reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443) &&
+      if (!e &&
+          ((dst.storage.ss_family == AF_INET && dst.len >= sizeof(sockaddr_in) &&
+            reinterpret_cast<sockaddr_in*>(dst.ptr())->sin_port == htons(443)) ||
+           (dst.storage.ss_family == AF_INET6 && dst.len >= sizeof(sockaddr_in6) &&
+            reinterpret_cast<sockaddr_in6*>(dst.ptr())->sin6_port == htons(443))) &&
           std::string_view(g_exe_path).ends_with("/com.apple.WebKit.Networking")) {
         int type;
         socklen_t length = sizeof type;

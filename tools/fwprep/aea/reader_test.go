@@ -104,3 +104,26 @@ func TestReaderDoesNotCacheErrors(t *testing.T) {
 		t.Fatalf("retry: got %d bytes, %v", n, err)
 	}
 }
+
+type eofAtEndReaderAt struct {
+	r    io.ReaderAt
+	size int64
+}
+
+func (e eofAtEndReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := e.r.ReadAt(p, off)
+	if err == nil && off+int64(n) == e.size {
+		return n, io.EOF
+	}
+	return n, err
+}
+
+func TestReaderAcceptsEOFAtExactEnd(t *testing.T) {
+	r, want := testReader(t)
+	br := r.source.(*bytes.Reader)
+	r.source = eofAtEndReaderAt{r: br, size: br.Size()}
+	dst := make([]byte, len(want))
+	if n, err := r.ReadAt(dst, 0); n != len(want) || err != nil || !bytes.Equal(dst, want) {
+		t.Fatalf("read with EOF at exact end: got %d bytes, %v", n, err)
+	}
+}

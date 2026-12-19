@@ -11,6 +11,8 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 
 #include "darwin.h"
@@ -20,13 +22,14 @@ namespace d = idroid::darwin;
 
 bool listed_at(const uint8_t* block, size_t used, size_t* at, Listed* out) {
   // Darwin's record: d_ino, d_seekoff, d_reclen, d_namlen, d_type, d_name, 8-aligned.
-  if (*at + 21 > used) return false;
+  if (!block || !at || !out || *at > used || used - *at < 21) return false;
   uint16_t reclen, namlen;
   memcpy(&reclen, block + *at + 16, 2);
   memcpy(&namlen, block + *at + 18, 2);
   // The name is terminated inside the record: 21 bytes of header, then the name and its NUL,
   // rounded up to eight. A record shorter than that is not one this module wrote.
-  if (reclen < 22 || *at + reclen > used || reclen < 22 + namlen) return false;
+  if (reclen < 22 || used - *at < reclen || static_cast<size_t>(reclen) < 22u + namlen) return false;
+  if (block[*at + 21 + namlen] != '\0') return false;
   memcpy(&out->ino, block + *at, 8);
   out->namlen = namlen;
   out->name = reinterpret_cast<const char*>(block + *at + 21);
@@ -60,7 +63,14 @@ int64_t getdirentries64(int fd, uint8_t* out, size_t cap, int64_t* base, int* er
     bool full = false;
     while (i < n) {
       auto* e = reinterpret_cast<struct dirent64*>(buf + i);
-      size_t namlen = strlen(e->d_name);
+      const size_t name_off = offsetof(struct dirent64, d_name);
+      if (e->d_reclen < name_off || e->d_reclen > static_cast<size_t>(n - i)) break;
+      const size_t max_name = e->d_reclen - name_off;
+      const size_t namlen = strnlen(e->d_name, max_name);
+      if (namlen == max_name || namlen > UINT16_MAX - 22) {
+        *err = d::EINVAL_;
+        return -1;
+      }
       // Darwin's record: d_ino, d_seekoff, d_reclen, d_namlen, d_type, d_name, 8-aligned.
       size_t rec = (8 + 8 + 2 + 2 + 1 + namlen + 1 + 7) & ~size_t{7};
       if (used + rec > cap) {

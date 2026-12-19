@@ -41,6 +41,10 @@ static char httpsResult(NSURLResponse *response, NSError *error) {
   return status >= 200 && status < 300 ? '+' : 'H';
 }
 
+static void writeNetworkCode(int fd, char code) {
+  while (write(fd, &code, 1) < 0 && errno == EINTR) {}
+}
+
 // 每次检查只打开一次结果文件。即使 Android 超时后重试，迟到的写入也只会落到旧文件。
 static void checkNetwork(void) {
   int fd = open("/dev/idroid-network-report", O_WRONLY | O_CLOEXEC);
@@ -49,12 +53,12 @@ static void checkNetwork(void) {
   static dispatch_once_t once;
   dispatch_once(&once, ^{ idle = dispatch_semaphore_create(1); });
   if (dispatch_semaphore_wait(idle, DISPATCH_TIME_NOW)) {
-    write(fd, "B", 1);
+    writeNetworkCode(fd, 'B');
     close(fd);
     return;
   }
   void (^finish)(char) = ^(char code) {
-    write(fd, &code, 1);
+    writeNetworkCode(fd, code);
     close(fd);
     dispatch_semaphore_signal(idle);
   };
@@ -62,7 +66,7 @@ static void checkNetwork(void) {
   NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     @autoreleasepool {
-      write(fd, guestInterfaceUp() ? "+" : "-", 1);
+      writeNetworkCode(fd, guestInterfaceUp() ? '+' : '-');
       struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *answer = NULL;
       int err = getaddrinfo("example.com.", NULL, &hints, &answer);
       BOOL found = !err && answer && answer->ai_addr && answer->ai_family == AF_INET &&
@@ -71,7 +75,7 @@ static void checkNetwork(void) {
       if (NSProcessInfo.processInfo.systemUptime - start >= 10) { finish('T'); return; }
       // URLSession can resolve through Network.framework even when libc fails.
       // 'D' keeps HTTPS pending. Older helpers ended the report with '-' instead.
-      write(fd, found ? "+" : "D", 1);
+      writeNetworkCode(fd, found ? '+' : 'D');
       NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
       config.HTTPCookieStorage = nil;
       config.HTTPShouldSetCookies = NO;
@@ -85,9 +89,12 @@ static void checkNetwork(void) {
       req.HTTPMethod = @"HEAD";
       [req setValue:@"iDroid" forHTTPHeaderField:@"User-Agent"];
       [req setValue:@"*" forHTTPHeaderField:@"Accept-Language"];
-      [[session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        finish(httpsResult(response, error));
-      }] resume];
+      NSURLSessionDataTask *task = [session dataTaskWithRequest:req
+          completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            finish(httpsResult(response, error));
+          }];
+      if (task) [task resume];
+      else finish('-');
       [session finishTasksAndInvalidate];
     }
   });

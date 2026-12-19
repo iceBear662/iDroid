@@ -148,6 +148,7 @@ final class VideoEncoderLink {
         int index = codec.dequeueInputBuffer(500000);
         if (index < 0) throw new IOException("AVC input stalled");
         ByteBuffer buffer = codec.getInputBuffer(index);
+        if (buffer == null) throw new IOException("AVC input buffer unavailable");
         if (stride == width && slice == height) {
             buffer.put(pixels);
         } else {
@@ -167,8 +168,15 @@ final class VideoEncoderLink {
             try {
                 if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) continue;
                 if (info.size <= 0 || info.presentationTimeUs != pts) throw new IOException("Delayed AVC output");
+                ByteBuffer outBuf = codec.getOutputBuffer(index);
+                if (outBuf == null || info.offset < 0 || info.offset > outBuf.capacity()
+                        || info.size > outBuf.capacity() - info.offset)
+                    throw new IOException("Invalid AVC output buffer");
+                outBuf.clear();
+                outBuf.position(info.offset);
+                outBuf.limit(info.offset + info.size);
                 if (info.size > encoded.length) encoded = new byte[info.size];
-                codec.getOutputBuffer(index).get(encoded, 0, info.size);
+                outBuf.get(encoded, 0, info.size);
                 return;
             } finally {
                 codec.releaseOutputBuffer(index, false);

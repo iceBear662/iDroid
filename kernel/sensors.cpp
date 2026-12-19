@@ -39,18 +39,22 @@ void report_location(const Report& r) {
   // A fix from the future (no such clock) counts as made now.
   const int64_t at = r.boottime_ns > 0 && r.boottime_ns <= now ? r.boottime_ns : now;
   if (!g_shared || !std::isfinite(f.latitude) || !std::isfinite(f.longitude) || f.latitude < -90 ||
-      f.latitude > 90 || f.longitude < -180 || f.longitude > 180 || !(f.horizontal_accuracy > 0))
+      f.latitude > 90 || f.longitude < -180 || f.longitude > 180 ||
+      !std::isfinite(f.horizontal_accuracy) || !(f.horizontal_accuracy > 0))
     return;
   bool first;
   {
     shm::Hold hold(g_shared->lock);
-    first = g_shared->fix_generation.load(std::memory_order_relaxed) == 0;
+    const uint32_t cur = g_shared->fix_generation.load(std::memory_order_relaxed);
+    first = cur == 0;
     // Providers (GPS and the network's, before the fused one) may deliver out of the order
     // they made their fixes in: an older one never moves the phone back to where it was.
     if (!first && at < g_shared->fix_at_ns) return;
     g_shared->fix = f;
     g_shared->fix_at_ns = at;
-    g_shared->fix_generation.fetch_add(1, std::memory_order_release);
+    uint32_t next = cur + 1;
+    if (next == 0) next = 1;  // 0 is reserved for "no fix yet"
+    g_shared->fix_generation.store(next, std::memory_order_release);
   }
   shm::wake_all(&g_shared->fix_wake);
   // Never log coordinates; only note when the first fix arrives.

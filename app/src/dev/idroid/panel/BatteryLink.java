@@ -155,10 +155,14 @@ final class BatteryLink {
         BatteryManager bm = app.getSystemService(BatteryManager.class);
         // Microamperes, by the documentation; the sign is not the same from one vendor to
         // the next, the charging status is: into the battery while it charges, out otherwise.
-        int microamps = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
+        int microamps = bm != null
+                ? bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+                : Integer.MIN_VALUE;
         int current = microamps == Integer.MIN_VALUE ? 0 : Math.abs(microamps / 1000);
         if (status != BatteryManager.BATTERY_STATUS_CHARGING) current = -current;
-        int microampHours = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
+        int microampHours = bm != null
+                ? bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
+                : Integer.MIN_VALUE;
         int charge = microampHours == Integer.MIN_VALUE || microampHours <= 0 ? -1 : microampHours / 1000;
         int cycles = Build.VERSION.SDK_INT >= 34 ? i.getIntExtra(BatteryManager.EXTRA_CYCLE_COUNT, -1) : -1;
         ByteBuffer b = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
@@ -250,8 +254,8 @@ final class BatteryLink {
             s.connect(new LocalSocketAddress(socketPath(app, device).getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
             if (s.getPeerCredentials().getUid() != android.os.Process.myUid())
                 throw new IOException("unexpected battery socket peer");
-        } catch (IOException e) {
-            s.close();
+        } catch (IOException | RuntimeException e) {
+            try { s.close(); } catch (IOException ignored) {}
             throw e;
         }
         synchronized (lock) {
@@ -279,6 +283,8 @@ final class BatteryLink {
             lock.notifyAll();
         }
         if (s != null) {
+            try { s.shutdownInput(); } catch (IOException ignored) {}
+            try { s.shutdownOutput(); } catch (IOException ignored) {}
             try {
                 s.close();
             } catch (IOException ignored) {

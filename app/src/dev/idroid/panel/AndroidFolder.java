@@ -137,7 +137,7 @@ final class AndroidFolder {
         try {
             socket.bind(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
             server = new LocalServerSocket(socket.getFileDescriptor());
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             try { socket.close(); } catch (IOException close) { e.addSuppressed(close); }
             Log.e("iDroid", "Cannot start Android folder listener", e);
             return;
@@ -158,6 +158,7 @@ final class AndroidFolder {
                     if (active.remove(device, socket)) Log.e("iDroid", "Android folder listener stopped", e);
                 }
             } finally {
+                try { server.close(); } catch (IOException e) { Log.w("iDroid", "Closing folder server", e); }
                 try { socket.close(); } catch (IOException e) { Log.w("iDroid", "Closing folder listener", e); }
             }
         }, "Android folder").start();
@@ -170,6 +171,7 @@ final class AndroidFolder {
 
     private static void serve(Context app, Device device, LocalSocket peer) {
         try (LocalSocket socket = peer) {
+            if (socket.getPeerCredentials().getUid() != android.os.Process.myUid()) return;
             socket.setSoTimeout(5000);
             DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));

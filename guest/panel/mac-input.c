@@ -101,6 +101,26 @@ static bool begin(void) {
   return TISSelectInputSource(hex) == noErr;
 }
 
+static bool recv_all(int fd, uint8_t *buf, size_t len) {
+  for (size_t got = 0; got < len;) {
+    ssize_t n = recv(fd, buf + got, len - got, MSG_WAITALL);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    got += (size_t)n;
+  }
+  return true;
+}
+
+static bool write_all(int fd, const uint8_t *buf, size_t len) {
+  for (size_t sent = 0; sent < len;) {
+    ssize_t n = write(fd, buf + sent, len - sent);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    sent += (size_t)n;
+  }
+  return true;
+}
+
 static void confirm_layout(CFRunLoopTimerRef timer, void *info) {
   cancel_timer();
   if (!selected(hex)) {
@@ -112,7 +132,8 @@ static void confirm_layout(CFRunLoopTimerRef timer, void *info) {
     return;
   }
   int fd = CFFileDescriptorGetNativeDescriptor(client);
-  if (write(fd, "U", 1) != 1) {
+  static const uint8_t ack = 'U';
+  if (!write_all(fd, &ack, 1)) {
     finish();
     return;
   }
@@ -169,9 +190,9 @@ static void clipboard(int fd, bool get) {
       n = len > kTextLimit ? 0xffff : (unsigned)len;
       if (n <= kTextLimit) CFDataGetBytes(text, CFRangeMake(0, len), data + 2);
     }
-  } else if (recv(fd, data, 2, MSG_WAITALL) == 2) {
+  } else if (recv_all(fd, data, 2)) {
     unsigned len = data[0] * 256u + data[1];
-    if (len && len <= kTextLimit && recv(fd, data + 2, len, MSG_WAITALL) == len) {
+    if (len && len <= kTextLimit && recv_all(fd, data + 2, len)) {
       // Validate the entire request before replacing the user's clipboard.
       CFStringRef valid = CFStringCreateWithBytes(NULL, data + 2, len, kCFStringEncodingUTF8, false);
       if (valid) {
@@ -186,18 +207,15 @@ static void clipboard(int fd, bool get) {
   data[0] = n >> 8;
   data[1] = n & 255;
   unsigned size = get && n <= kTextLimit ? n + 2 : 2;
-  for (unsigned sent = 0; sent < size;) {
-    ssize_t written = write(fd, data + sent, size - sent);
-    if (written < 0 && errno == EINTR) continue;
-    if (written <= 0) break;
-    sent += (unsigned)written;
-  }
+  (void)write_all(fd, data, size);
 }
 
 // Return the on-screen menu bar height as a fraction of the main display
 // (0..65535). Zero means hidden, EOF means unavailable. A background app's
 // status bar thickness and visibleFrame don't follow full-screen transitions.
 static void menu_bar(int fd) {
+  struct timeval timeout = {.tv_sec = 1};
+  if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout))) return;
   CGRect screen = CGDisplayBounds(CGMainDisplayID());
   if (screen.size.width <= 0 || screen.size.height <= 0) return;
   CFArrayRef windows = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
@@ -222,7 +240,7 @@ static void menu_bar(int fd) {
   CFRelease(windows);
   if (count > 0) {
     uint8_t reply[2] = {h >> 8, h & 255};
-    (void)write(fd, reply, sizeof(reply));
+    (void)write_all(fd, reply, sizeof(reply));
   }
 }
 
@@ -234,7 +252,9 @@ static void request(CFFileDescriptorRef ref, CFOptionFlags flags, void *info) {
   --pending;
   int fd = CFFileDescriptorGetNativeDescriptor(ref);
   char byte;
-  if (read(fd, &byte, 1) == 1) {
+  ssize_t n;
+  do { n = read(fd, &byte, 1); } while (n < 0 && errno == EINTR);
+  if (n == 1) {
     if (byte == 'U' && !client) {
       client = ref;
       if (begin()) confirm_layout(NULL, NULL);

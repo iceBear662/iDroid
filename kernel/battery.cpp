@@ -85,6 +85,7 @@ void init() {
 }
 
 void enable() {
+  if (!g_shared) return;
   g_shared->enabled.store(true, std::memory_order_release);
 }
 
@@ -93,6 +94,7 @@ bool enabled() {
 }
 
 bool wait_for_report_until(std::chrono::steady_clock::time_point deadline) {
+  if (!g_shared) return false;
   using Clock = std::chrono::steady_clock;
   while (g_shared->generation.load(std::memory_order_acquire) == 0) {
     const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - Clock::now()).count();
@@ -107,6 +109,7 @@ bool wait_for_report() {
 }
 
 void report(const Report& r) {
+  if (!g_shared) return;
   bool first;
   {
     shm::Hold hold(g_shared->lock);
@@ -123,6 +126,7 @@ void report(const Report& r) {
 }
 
 bool current(Report* out, int64_t* full_charge) {
+  if (!g_shared) return false;
   shm::Hold hold(g_shared->lock);
   if (g_shared->generation.load(std::memory_order_relaxed) == 0) return false;
   *out = g_shared->report;
@@ -131,6 +135,7 @@ bool current(Report* out, int64_t* full_charge) {
 }
 
 uint64_t add_interest(uint32_t port, const uint64_t refs[8], uint64_t service_node) {
+  if (!g_shared) return 0;
   std::lock_guard<std::mutex> hold(g_clients_lock);
   Client c{};
   c.generation = g_shared->generation.load(std::memory_order_acquire);

@@ -83,7 +83,10 @@ final class AudioLink {
             if (!prefer(null)) {
                 // A stale preference that cannot be cleared must not survive
                 // unplug. Reconnect with a fresh track, as for a failed write.
-                try { socket.close(); } catch (IOException ignored) { }
+                HostSocket s = socket;
+                if (s != null) {
+                    try { s.close(); } catch (IOException ignored) { }
+                }
                 return;
             }
         }

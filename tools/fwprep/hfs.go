@@ -235,6 +235,9 @@ func isHFSVolume(disk io.ReaderAt, off int64) bool {
 
 // hfsPartition finds the HFS+ volume on a disk: in a partition map, or the whole disk.
 func hfsPartition(disk io.ReaderAt, size int64) (io.ReaderAt, int64, bool) {
+	if size <= 0 {
+		return nil, 0, false
+	}
 	be, le := binary.BigEndian, binary.LittleEndian
 	sector := make([]byte, 512)
 	section := func(first, count uint64) (io.ReaderAt, int64, bool) {
@@ -275,10 +278,14 @@ func hfsPartition(disk io.ReaderAt, size int64) (io.ReaderAt, int64, bool) {
 		table := le.Uint64(hdr[72:])
 		count := uint64(le.Uint32(hdr[80:]))
 		esize := uint64(le.Uint32(hdr[84:]))
-		if esize >= 128 && count <= 1024 && table < uint64(size)/512 {
+		if esize >= 128 && esize <= 4096 && count <= 1024 && table < uint64(size)/512 {
 			e := make([]byte, 48)
 			for i := uint64(0); i < count; i++ {
-				if _, err := disk.ReadAt(e, int64(table*512+i*esize)); err != nil {
+				off := table*512 + i*esize
+				if off > uint64(size) || uint64(size)-off < uint64(len(e)) {
+					break
+				}
+				if _, err := disk.ReadAt(e, int64(off)); err != nil {
 					break
 				}
 				if string(e[:16]) != string(hfsGUID) {
@@ -470,19 +477,25 @@ func hfsWalkLeaves(t *hfsFork, fn func(key, data []byte) error) error {
 			return errors.New("B-tree leaf chain reaches a node that is not a leaf")
 		}
 		count := int(be.Uint16(node[10:]))
+		end := nodeSize - 2*int64(count+1)
+		if end < 14 {
+			return errors.New("B-tree record count outside its node")
+		}
 		for i := 0; i < count; i++ {
 			at := int64(be.Uint16(node[nodeSize-2*int64(i+1):]))
-			if at+2 > nodeSize {
+			if at < 14 || at+2 > end {
 				return errors.New("B-tree record outside its node")
 			}
 			klen := int64(be.Uint16(node[at:]))
-			end := nodeSize - 2*int64(count+1)
 			if at+2+klen > end {
 				return errors.New("B-tree key outside its node")
 			}
 			// Records are 2-byte aligned.
 			dataAt := at + 2 + klen
 			dataAt += dataAt & 1
+			if dataAt > end {
+				return errors.New("B-tree record outside its node")
+			}
 			next := end
 			if i+1 < count {
 				next = int64(be.Uint16(node[nodeSize-2*int64(i+2):]))
@@ -600,11 +613,11 @@ func (a *hfsAttr) attrValue() ([]byte, error) {
 	if a.fork == nil {
 		return a.value, nil
 	}
-	if a.fork.size > hfsMaxAttr {
+	if a.fork.size < 0 || a.fork.size > hfsMaxAttr {
 		return nil, fmt.Errorf("attribute %s of %d bytes", a.name, a.fork.size)
 	}
 	b := make([]byte, a.fork.size)
-	if _, err := a.fork.ReadAt(b, 0); err != nil && err != io.EOF {
+	if err := readExactAt(a.fork, b, 0); err != nil {
 		return nil, err
 	}
 	return b, nil
@@ -675,7 +688,9 @@ func (u *hfsUnpack) need(skip map[string]bool) int64 {
 			total += 4096
 			switch {
 			case e.folder:
-				walk(e.id)
+				if !onPath[e.id] {
+					walk(e.id)
+				}
 			case e.kind == "slnkrhap":
 			case e.kind == "hlnkhfs+":
 				// Each link as a copy: where Android refuses the hard link, linkOrCopy copies.
@@ -841,6 +856,9 @@ func (v *hfsVolume) extract(dest string, q []byte) error {
 			p := filepath.Join(dir, e.name)
 			switch {
 			case e.folder:
+				if onPath[e.id] {
+					continue
+				}
 				if err := os.Mkdir(p, 0o755); err != nil && !os.IsExist(err) {
 					fail(err)
 					continue
@@ -852,7 +870,7 @@ func (v *hfsVolume) extract(dest string, q []byte) error {
 				fk := v.fork(e.data, e.id, 0)
 				if fk.size > 0 && fk.size < 4096 {
 					target = make([]byte, fk.size)
-					if _, err := fk.ReadAt(target, 0); err != nil && err != io.EOF {
+					if err := readExactAt(fk, target, 0); err != nil {
 						fail(err)
 						continue
 					}
@@ -951,8 +969,12 @@ func (u *hfsUnpack) writeFile(e *hfsEntry, path string) error {
 		}
 	} else {
 		fk := u.v.fork(e.data, e.id, 0)
-		buf := make([]byte, 1<<20)
-		_, err = io.CopyBuffer(out, io.NewSectionReader(fk, 0, fk.size), buf)
+		if fk.size < 0 {
+			err = fmt.Errorf("negative file size %d", fk.size)
+		} else {
+			buf := make([]byte, 1<<20)
+			_, err = io.CopyBuffer(out, io.NewSectionReader(fk, 0, fk.size), buf)
+		}
 	}
 	if cerr := out.Close(); err == nil {
 		err = cerr
@@ -1005,7 +1027,7 @@ func (u *hfsUnpack) finish(e *hfsEntry, path string) error {
 	if !folder && !compressed && len(e.rsrc) == 80 {
 		if rs := u.v.fork(e.rsrc, e.id, 0xff); rs.size > 0 && rs.size <= hfsMaxAttr {
 			b := make([]byte, rs.size)
-			if _, err := rs.ReadAt(b, 0); err == nil || err == io.EOF {
+			if err := readExactAt(rs, b, 0); err == nil {
 				u.setAttr(path, resourceName, b)
 			}
 		}

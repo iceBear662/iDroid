@@ -11,7 +11,8 @@ static BOOL transfer(int fd, void *buffer, size_t size, BOOL sending) {
   while (size) {
     ssize_t n = sending ? write(fd, p, size) : read(fd, p, size);
     if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) return NO;
+    if (n == 0) { errno = EIO; return NO; }
+    if (n < 0) return NO;
     p += n;
     size -= n;
   }
@@ -32,6 +33,7 @@ NSDictionary *folderRequest(NSString *op, NSArray *path, NSURL *target, NSProgre
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof yes);
     struct timeval timeout = {30, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
     NSMutableData *json = [[NSJSONSerialization dataWithJSONObject:@{@"op":op, @"path":path}
                                                        options:0 error:error] mutableCopy];
     uint32_t size = htonl((uint32_t)json.length);
@@ -50,7 +52,7 @@ NSDictionary *folderRequest(NSString *op, NSArray *path, NSURL *target, NSProgre
       return nil;
     }
     if (target) {
-      output = open(target.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY, 0600);
+      output = open(target.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
       if (output < 0) { *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil]; return nil; }
       progress.totalUnitCount = [response[@"item"][@"size"] longLongValue];
       NSMutableData *buffer = [NSMutableData dataWithLength:65536];

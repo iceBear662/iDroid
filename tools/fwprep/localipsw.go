@@ -6,6 +6,7 @@ import (
 	"archive/zip"
 	"fmt"
 	"io"
+	"math"
 	"os"
 )
 
@@ -33,6 +34,9 @@ func openLocalIPSW(f *os.File, fw firmwareSet) (*localIPSW, error) {
 	return parseLocalIPSW(f, size, fw.members())
 }
 func parseLocalIPSW(source io.ReaderAt, size int64, members []ipswMember) (*localIPSW, error) {
+	if len(members) == 0 {
+		return nil, fmt.Errorf("empty IPSW member list")
+	}
 	z, err := zip.NewReader(source, size)
 	if err != nil {
 		return nil, err
@@ -79,6 +83,9 @@ func (a *localIPSW) extractFile(name, dst string) error {
 	if f == nil {
 		return fmt.Errorf("missing member: %s", name)
 	}
+	if f.UncompressedSize64 >= math.MaxInt64 {
+		return fmt.Errorf("%s: size too large (%d)", name, f.UncompressedSize64)
+	}
 	r, err := f.Open()
 	if err != nil {
 		return err
@@ -106,6 +113,12 @@ func (a *localIPSW) extractFile(name, dst string) error {
 }
 func (a *localIPSW) tree() ([]byte, error) {
 	f := a.members[a.tree_]
+	if f == nil {
+		return nil, fmt.Errorf("missing device tree member: %s", a.tree_)
+	}
+	if f.UncompressedSize64 >= math.MaxInt64 {
+		return nil, fmt.Errorf("device tree size too large (%d)", f.UncompressedSize64)
+	}
 	r, err := f.Open()
 	if err != nil {
 		return nil, err

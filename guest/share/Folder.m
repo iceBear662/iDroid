@@ -281,9 +281,15 @@ static NSData *snapshotAnchor(NSArray *children, NSArray *path) {
     NSDictionary *downloaded = reply[@"item"] ?: row;
     if (downloaded[@"modified"]) {
       long long ms = [downloaded[@"modified"] longLongValue];
+      long long sec = ms / 1000;
+      long long rem = ms % 1000;
+      if (rem < 0) {
+        rem += 1000;
+        --sec;
+      }
       struct timeval tv[2] = {};
-      tv[0].tv_sec = tv[1].tv_sec = (time_t)(ms / 1000);
-      tv[0].tv_usec = tv[1].tv_usec = (suseconds_t)((ms % 1000) * 1000);
+      tv[0].tv_sec = tv[1].tv_sec = (time_t)sec;
+      tv[0].tv_usec = tv[1].tv_usec = (suseconds_t)(rem * 1000);
       utimes(tmp.fileSystemRepresentation, tv);
     }
     if (rename(tmp.fileSystemRepresentation, url.fileSystemRepresentation) != 0) {

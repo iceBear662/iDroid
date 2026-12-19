@@ -13,7 +13,7 @@ namespace display_socket {
 
 // The normal app launches the host itself. Never replace a development relay command.
 inline pid_t direct_parent(const char* opt, const char* relay) {
-  if (!opt || strcmp(opt, "1") || relay[0] != '/' || strpbrk(relay, " \t\r\n") ||
+  if (!opt || !relay || strcmp(opt, "1") || relay[0] != '/' || strpbrk(relay, " \t\r\n") ||
       strcmp(strrchr(relay, '/'), "/libidroidrelay.so"))
     return 0;
   return getppid();
@@ -31,6 +31,7 @@ inline Link connect_parent(pid_t parent, const char* name) {
   // While the launching app is still our parent, a failed direct attempt
   // must not open a new connection through the name-only relay.
   constexpr Link retry{-1, true};
+  if (!name) return retry;
   sockaddr_un sa = {};
   sa.sun_family = AF_UNIX;
   const size_t n = strlen(name);
@@ -39,7 +40,8 @@ inline Link connect_parent(pid_t parent, const char* name) {
   const socklen_t len = offsetof(sockaddr_un, sun_path) + 1 + n;
   const int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   if (fd < 0) return retry;
-  if (connect(fd, reinterpret_cast<sockaddr*>(&sa), len) != 0) {
+  while (connect(fd, reinterpret_cast<sockaddr*>(&sa), len) != 0) {
+    if (errno == EINTR) continue;
     close(fd);
     return retry;
   }

@@ -136,13 +136,24 @@ func (r *Reader) ReadAt(p []byte, off int64) (int, error) {
 	n := 0
 	for n < len(p) && off < r.Size() {
 		index := int(off / int64(r.root.SegmentSize))
+		if index < 0 || index >= len(r.segments) {
+			return n, io.ErrUnexpectedEOF
+		}
 		part := r.segment(index)
 		if part.err != nil {
 			part.readers.Add(-1)
 			return n, part.err
 		}
-		count := copy(p[n:], part.data[off-r.segments[index].output:])
+		rel := off - r.segments[index].output
+		if rel < 0 || rel >= int64(len(part.data)) {
+			part.readers.Add(-1)
+			return n, io.ErrUnexpectedEOF
+		}
+		count := copy(p[n:], part.data[rel:])
 		part.readers.Add(-1)
+		if count == 0 {
+			return n, io.ErrUnexpectedEOF
+		}
 		n += count
 		off += int64(count)
 	}

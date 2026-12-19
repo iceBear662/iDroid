@@ -285,7 +285,7 @@ final class TorchLink {
                         state.finishLocalOff();
                     }
                 }
-            } catch (CameraAccessException | IllegalArgumentException | SecurityException e) {
+            } catch (CameraAccessException | RuntimeException e) {
                 Log.w(TAG, "cannot set torch mode (" + op + ")", e);
                 synchronized (lock) {
                     state.failLocalOp(e instanceof CameraAccessException, expectOffCb);
@@ -385,8 +385,8 @@ final class TorchLink {
             s.connect(new LocalSocketAddress(socketPath(app).getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
             if (s.getPeerCredentials().getUid() != android.os.Process.myUid())
                 throw new IOException("unexpected torch socket peer");
-        } catch (IOException e) {
-            s.close();
+        } catch (IOException | RuntimeException e) {
+            try { s.close(); } catch (IOException ignored) {}
             throw e;
         }
         synchronized (lock) {
@@ -434,6 +434,8 @@ final class TorchLink {
             if (dropped) turnOffIfOwnedLocked();
         }
         if (s != null) {
+            try { s.shutdownInput(); } catch (IOException ignored) {}
+            try { s.shutdownOutput(); } catch (IOException ignored) {}
             try {
                 s.close();
             } catch (IOException ignored) {

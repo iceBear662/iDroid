@@ -172,7 +172,7 @@ void* device_main(void* arg) {
         if (errno == EINTR) continue;
         break;
       }
-      if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
+      if (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
         bool ok = true;
         while (true) {
           uint8_t buf[64];
@@ -213,7 +213,9 @@ void* device_main(void* arg) {
       if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
       if (fds[1].revents & POLLIN) {
         uint64_t val = 0;
-        while (read(d->wake_fd, &val, sizeof val) > 0) {}
+        ssize_t dr;
+        do dr = read(d->wake_fd, &val, sizeof val);
+        while (dr > 0 || (dr < 0 && errno == EINTR));
         if (!send_status_if_newer(d)) break;
       }
       if (d->status_pending && (fds[0].revents & POLLOUT)) {
@@ -230,13 +232,15 @@ void* device_main(void* arg) {
       }
       if (fds[1].revents & POLLIN) {
         uint64_t val = 0;
-        while (read(d->wake_fd, &val, sizeof val) > 0) {}
+        ssize_t dr;
+        do dr = read(d->wake_fd, &val, sizeof val);
+        while (dr > 0 || (dr < 0 && errno == EINTR));
         if (!send_status_if_newer(d)) break;
       }
       if (d->status_pending && (fds[0].revents & POLLOUT)) {
         if (!send_status_if_newer(d)) break;
       }
-      if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+      if (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
         uint8_t buf[64];
         iovec iov{buf, sizeof buf};
         union {
@@ -503,9 +507,12 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
     }
     // Deliver the initial status immediately so a nonblocking read right after open() succeeds.
     Status initial = current_status(&initial_gen);
-    ssize_t w = (accmode == O_RDWR)
-                    ? send(worker_fd, &initial, sizeof initial, MSG_DONTWAIT | MSG_NOSIGNAL)
-                    : write(worker_fd, &initial, sizeof initial);
+    ssize_t w;
+    do {
+      w = (accmode == O_RDWR)
+              ? send(worker_fd, &initial, sizeof initial, MSG_DONTWAIT | MSG_NOSIGNAL)
+              : write(worker_fd, &initial, sizeof initial);
+    } while (w < 0 && errno == EINTR);
     if (w != static_cast<ssize_t>(sizeof initial)) {
       const int err = errno;
       close(wake);

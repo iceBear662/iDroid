@@ -56,6 +56,10 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
     struct { int64_t sec, nsec; } to;
     if (!vm::range_in_guest(arg + sizeof df, sizeof to)) return Sys::fail(d::EFAULT_);
     memcpy(&to, gp<uint8_t>(arg + sizeof df), sizeof to);
+    if (to.sec < 0 || to.nsec < 0 || to.nsec >= 1000000000LL) {
+      if (fcntl(fd, F_GETFD) < 0) return Sys::fail(d::err(errno));
+      return Sys::fail(d::EINVAL_);
+    }
     // Widen before scaling the guest's 64-bit seconds; keep sub-ms timeouts intact.
     const auto timeout_ns = static_cast<__int128>(to.sec) * 1000000000 + to.nsec;
     int64_t start_ns = -1;

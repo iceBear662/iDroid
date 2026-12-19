@@ -146,7 +146,10 @@ void set_root(const char* r_in) {
   memcpy(g_root, r, g_root_len);
   g_root[g_root_len] = 0;
   if (!g_shm[0]) snprintf(g_shm, sizeof g_shm, "%s/../.ikernel-shm", g_root);
-  for (SysCacheSlot& slot : g_sys_cache) slot.valid = false;
+  for (SysCacheSlot& slot : g_sys_cache) {
+    if (slot.valid) slot.valid = false;
+    if (slot.busy.test(std::memory_order_relaxed)) slot.busy.clear(std::memory_order_relaxed);
+  }
 }
 
 const char* root() { return g_root; }
@@ -175,6 +178,14 @@ int chdir(const char* guest, bool thread) {
 void thread_cwd_clear() { t_cwd.clear(); }
 
 void fork_child() {
+  // Read-only scan avoids COW faults on clean cache pages while recovering any slot
+  // whose parent holder was mid-lookup or mid-insert when fork() ran.
+  for (SysCacheSlot& slot : g_sys_cache) {
+    if (slot.busy.test(std::memory_order_relaxed)) {
+      slot.valid = false;
+      slot.busy.clear(std::memory_order_relaxed);
+    }
+  }
   // XNU's fdcopy: a child forked by a thread with a directory of its own starts there.
   if (t_cwd.empty()) return;
   strcpy(g_cwd, t_cwd.c_str());

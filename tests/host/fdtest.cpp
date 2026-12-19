@@ -223,6 +223,19 @@ int main() {
     bsd_fd::Listed junk;
     check(!bsd_fd::listed_at(buf2, static_cast<size_t>(n2), &bad, &junk),
           "a record past the block's end is not read");
+    size_t wrap = ~size_t{0} - 5;
+    check(!bsd_fd::listed_at(buf2, static_cast<size_t>(n2), &wrap, &junk),
+          "listed_at rejects size_t wraparound offset");
+    uint8_t unterminated[24] = {};
+    uint16_t rec24 = 24, nl2 = 2;
+    memcpy(unterminated + 16, &rec24, 2);
+    memcpy(unterminated + 18, &nl2, 2);
+    unterminated[21] = 'a';
+    unterminated[22] = 'b';
+    unterminated[23] = 'x';
+    size_t uat = 0;
+    check(!bsd_fd::listed_at(unterminated, sizeof unterminated, &uat, &junk),
+          "listed_at rejects record missing NUL terminator");
   }
 
   // A block cut short by the buffer: basep still marks its start, and the next block

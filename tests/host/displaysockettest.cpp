@@ -62,6 +62,7 @@ int main() {
   alarm(10);
   const char* relay = "/app/libidroidrelay.so";
   assert(!direct_parent(nullptr, relay) && !direct_parent("0", relay));
+  assert(!direct_parent("1", nullptr));
   assert(!direct_parent("01", relay) && !direct_parent("1", "libidroidrelay.so"));
   assert(!direct_parent("1", "run-as package relay") && !direct_parent("1", "/bin/sh /libidroidrelay.so"));
   char name[80];
@@ -92,6 +93,7 @@ int main() {
     memset(too_long, 'x', sizeof too_long - 1);
     too_long[sizeof too_long - 1] = 0;
     assert(connect_parent(owner, too_long).retry);
+    assert(connect_parent(owner, nullptr).retry);
 
     // A different process with the right UID must get neither frames nor a relay fallback.
     char other[80];

@@ -137,8 +137,7 @@ func isUDIF(src io.ReaderAt, size int64) bool {
 		return false
 	}
 	magic := make([]byte, 4)
-	_, err := src.ReadAt(magic, size-udifSector)
-	return err == nil && string(magic) == "koly"
+	return readExactAt(src, magic, size-udifSector) == nil && string(magic) == "koly"
 }
 
 func openUDIF(src io.ReaderAt, size int64) (*udif, error) {
@@ -146,7 +145,7 @@ func openUDIF(src io.ReaderAt, size int64) (*udif, error) {
 		return nil, errors.New("not a UDIF image")
 	}
 	koly := make([]byte, udifSector)
-	if _, err := src.ReadAt(koly, size-udifSector); err != nil {
+	if err := readExactAt(src, koly, size-udifSector); err != nil {
 		return nil, err
 	}
 	return readUDIF(src, size, koly, nil)
@@ -164,7 +163,7 @@ func readUDIF(src io.ReaderAt, size int64, koly []byte, check func([]byte) error
 		return nil, errors.New("UDIF image without its property list")
 	}
 	raw := make([]byte, xmlLen)
-	if _, err := src.ReadAt(raw, int64(xmlOff)); err != nil {
+	if err := readExactAt(src, raw, int64(xmlOff)); err != nil {
 		return nil, err
 	}
 	if check != nil {
@@ -461,11 +460,10 @@ var apfsGUID = []byte{0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11, 0xaa, 0x11
 func apfsPartition(disk io.ReaderAt, size int64) (io.ReaderAt, int64, error) {
 	isNX := func(off int64) bool {
 		m := make([]byte, 4)
-		_, err := disk.ReadAt(m, off+32)
-		return err == nil && string(m) == "NXSB"
+		return readExactAt(disk, m, off+32) == nil && string(m) == "NXSB"
 	}
 	hdr := make([]byte, 92)
-	if _, err := disk.ReadAt(hdr, udifSector); err == nil && string(hdr[:8]) == "EFI PART" {
+	if readExactAt(disk, hdr, udifSector) == nil && string(hdr[:8]) == "EFI PART" {
 		le := binary.LittleEndian
 		tableLBA := le.Uint64(hdr[72:])
 		count := uint64(le.Uint32(hdr[80:]))
@@ -483,7 +481,7 @@ func apfsPartition(disk io.ReaderAt, size int64) (io.ReaderAt, int64, error) {
 		}
 		var e [48]byte
 		for i := uint64(0); i < count; i++ {
-			if _, err := disk.ReadAt(e[:], int64(tableOff+i*entrySize)); err != nil {
+			if err := readExactAt(disk, e[:], int64(tableOff+i*entrySize)); err != nil {
 				return nil, 0, err
 			}
 			first, last := le.Uint64(e[32:]), le.Uint64(e[40:])

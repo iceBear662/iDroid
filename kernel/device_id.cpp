@@ -201,13 +201,14 @@ bool write_file_atomic(const char* dst, const char* data, size_t len) {
   if (n <= 0 || static_cast<size_t>(n) >= sizeof tmp) return false;
   int fd = mkstemp(tmp);
   if (fd < 0) return false;
+  (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
   (void)fchmod(fd, 0644);
   size_t off = 0;
   while (off < len) {
     ssize_t w = write(fd, data + off, len - off);
-    if (w < 0) {
-      if (errno == EINTR) continue;
-      int err = errno;
+    if (w <= 0) {
+      if (w < 0 && errno == EINTR) continue;
+      int err = w < 0 ? errno : EIO;
       close(fd);
       unlink(tmp);
       errno = err;
@@ -215,7 +216,10 @@ bool write_file_atomic(const char* dst, const char* data, size_t len) {
     }
     off += static_cast<size_t>(w);
   }
-  bool synced = (fsync(fd) == 0);
+  int fsync_rc;
+  do fsync_rc = fsync(fd);
+  while (fsync_rc != 0 && errno == EINTR);
+  bool synced = (fsync_rc == 0);
   int sync_err = synced ? 0 : errno;
   bool closed = (close(fd) == 0);
   int close_err = closed ? 0 : errno;

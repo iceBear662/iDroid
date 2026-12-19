@@ -281,7 +281,7 @@ func extract(img *image, from, dest string, opts extractOptions, progress func(f
 			close(stop)
 		})
 	}
-	for i := 0; i < workers; i++ {
+	for i := 0; i < max(workers, 1); i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -324,6 +324,18 @@ func extract(img *image, from, dest string, opts extractOptions, progress func(f
 }
 
 func (e *extractor) dir(r volumeReader, id uint64, dest, rel string, stop <-chan struct{}) error {
+	return e.walkDir(r, id, dest, rel, stop, map[uint64]bool{}, 0)
+}
+
+func (e *extractor) walkDir(r volumeReader, id uint64, dest, rel string, stop <-chan struct{}, onPath map[uint64]bool, depth int) error {
+	if depth > 256 {
+		return fmt.Errorf("%s: APFS folders too deep", rel)
+	}
+	if onPath[id] {
+		return fmt.Errorf("%s: cyclic APFS directory", rel)
+	}
+	onPath[id] = true
+	defer delete(onPath, id)
 	select {
 	case <-stop:
 		return nil // a worker failed: extract reports its error
@@ -359,7 +371,7 @@ func (e *extractor) dir(r volumeReader, id uint64, dest, rel string, stop <-chan
 		path := filepath.Join(dest, ent.Name)
 		switch ent.Type {
 		case uint16(types.DT_DIR):
-			if err := e.dir(r, ent.ID, path, childRel, stop); err != nil {
+			if err := e.walkDir(r, ent.ID, path, childRel, stop, onPath, depth+1); err != nil {
 				return err
 			}
 		case uint16(types.DT_LNK):
@@ -610,6 +622,7 @@ func decryptCmd(args []string) error {
 	}
 	info, err := f.Stat()
 	if err != nil {
+		f.Close()
 		return err
 	}
 	key, err := archiveKey(f, info.Size(), args[0]+".key")
@@ -637,10 +650,16 @@ func copyFile(from, to string) error {
 	}
 	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
+		os.Remove(to)
 		return err
 	}
 	if err := out.Close(); err != nil {
+		os.Remove(to)
 		return err
 	}
-	return os.Chmod(to, mode)
+	if err := os.Chmod(to, mode); err != nil {
+		os.Remove(to)
+		return err
+	}
+	return nil
 }

@@ -20,8 +20,10 @@ __attribute__((constructor)) static void installMapWidget(void) {
   Class options = objc_lookUpClass("MKMapSnapshotOptions");
   Method service = class_getInstanceMethod(options, sel_registerName("_useSnapshotService"));
   Method background = class_getInstanceMethod(options, sel_registerName("_rendersInBackground"));
-  if (!service || !background || strcmp(method_getTypeEncoding(service), "B16@0:8") ||
-      strcmp(method_getTypeEncoding(background), "B16@0:8")) return;
+  const char *serviceEnc = service ? method_getTypeEncoding(service) : NULL;
+  const char *backgroundEnc = background ? method_getTypeEncoding(background) : NULL;
+  if (!serviceEnc || !backgroundEnc || strcmp(serviceEnc, "B16@0:8") ||
+      strcmp(backgroundEnc, "B16@0:8")) return;
   method_setImplementation(background, (IMP)rendersInBackground);
   method_setImplementation(service, (IMP)useSnapshotService);
 }

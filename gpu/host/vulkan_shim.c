@@ -25,6 +25,7 @@
 // filtered too.
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,25 +39,27 @@
 #include "vulkan_shim.h"
 
 static PFN_vkGetInstanceProcAddr target;
-static PFN_vkGetPhysicalDeviceProperties2 real_get_props2;
-static PFN_vkCreateDevice real_create_device;
-static PFN_vkEnumerateDeviceExtensionProperties real_enum_device_ext;
+static _Atomic(PFN_vkGetPhysicalDeviceProperties2) real_get_props2;
+static _Atomic(PFN_vkCreateDevice) real_create_device;
+static _Atomic(PFN_vkEnumerateDeviceExtensionProperties) real_enum_device_ext;
 static int require_panvk;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
 
 static VkResult VKAPI_CALL shim_enumerate_device_extension_properties(
     VkPhysicalDevice pd, const char* layer, uint32_t* n, VkExtensionProperties* out) {
-    if (!real_enum_device_ext) return VK_ERROR_INITIALIZATION_FAILED;
-    if (layer) return real_enum_device_ext(pd, layer, n, out);
+    PFN_vkEnumerateDeviceExtensionProperties enum_fn =
+        atomic_load_explicit(&real_enum_device_ext, memory_order_acquire);
+    if (!enum_fn) return VK_ERROR_INITIALIZATION_FAILED;
+    if (layer) return enum_fn(pd, layer, n, out);
     uint32_t total = 0;
-    VkResult r = real_enum_device_ext(pd, layer, &total, NULL);
+    VkResult r = enum_fn(pd, layer, &total, NULL);
     if (r != VK_SUCCESS) return r;
     VkExtensionProperties* tmp =
         total ? (VkExtensionProperties*)malloc(total * sizeof(*tmp)) : NULL;
     if (total && !tmp) return VK_ERROR_OUT_OF_HOST_MEMORY;
     uint32_t got = total;
-    if (tmp) r = real_enum_device_ext(pd, layer, &got, tmp);
+    if (tmp) r = enum_fn(pd, layer, &got, tmp);
     if (r != VK_SUCCESS && r != VK_INCOMPLETE) {
         free(tmp);
         return r;
@@ -153,7 +156,11 @@ static VkResult VKAPI_CALL verify_panvk_create_device(VkPhysicalDevice phys,
                                                       const VkDeviceCreateInfo* info,
                                                       const VkAllocationCallbacks* alloc,
                                                       VkDevice* dev) {
-    if (!real_get_props2) return VK_ERROR_INCOMPATIBLE_DRIVER;
+    PFN_vkGetPhysicalDeviceProperties2 props2_fn =
+        atomic_load_explicit(&real_get_props2, memory_order_acquire);
+    PFN_vkCreateDevice create_fn =
+        atomic_load_explicit(&real_create_device, memory_order_acquire);
+    if (!props2_fn || !create_fn) return VK_ERROR_INCOMPATIBLE_DRIVER;
     VkPhysicalDeviceDriverProperties drv = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
     };
@@ -161,14 +168,14 @@ static VkResult VKAPI_CALL verify_panvk_create_device(VkPhysicalDevice phys,
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
         .pNext = &drv,
     };
-    real_get_props2(phys, &props);
+    props2_fn(phys, &props);
     if (drv.driverID != VK_DRIVER_ID_MESA_PANVK) {
         fprintf(stderr,
                 "libidroid_vulkan: expected Mesa PanVK, got driverID %u (%s); refusing\n",
                 (unsigned)drv.driverID, props.properties.deviceName);
         return VK_ERROR_INCOMPATIBLE_DRIVER;
     }
-    return real_create_device(phys, info, alloc, dev);
+    return create_fn(phys, info, alloc, dev);
 }
 
 __attribute__((visibility("default"))) PFN_vkVoidFunction VKAPI_CALL
@@ -178,13 +185,16 @@ vkGetInstanceProcAddr(VkInstance instance, const char* name) {
     PFN_vkVoidFunction fn = target(instance, name);
     if (hidden_extension_count > 0 && fn && name &&
         strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0) {
-        real_enum_device_ext = (PFN_vkEnumerateDeviceExtensionProperties)fn;
+        atomic_store_explicit(&real_enum_device_ext,
+                              (PFN_vkEnumerateDeviceExtensionProperties)fn, memory_order_release);
         return (PFN_vkVoidFunction)shim_enumerate_device_extension_properties;
     }
     if (require_panvk && fn && name && strcmp(name, "vkCreateDevice") == 0) {
-        real_create_device = (PFN_vkCreateDevice)fn;
-        real_get_props2 =
-            (PFN_vkGetPhysicalDeviceProperties2)target(instance, "vkGetPhysicalDeviceProperties2");
+        atomic_store_explicit(
+            &real_get_props2,
+            (PFN_vkGetPhysicalDeviceProperties2)target(instance, "vkGetPhysicalDeviceProperties2"),
+            memory_order_release);
+        atomic_store_explicit(&real_create_device, (PFN_vkCreateDevice)fn, memory_order_release);
         return (PFN_vkVoidFunction)verify_panvk_create_device;
     }
     return fn;

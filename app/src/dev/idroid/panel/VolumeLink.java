@@ -29,7 +29,7 @@ final class VolumeLink {
     private final String path;  // ikernel's socket, in this app's files directory
     private final Listener listener;
     private final Runnable onConnected;  // optional: the answer said before a record is read
-    private final LinkedBlockingQueue<Float> outgoing = new LinkedBlockingQueue<>();
+    private final LinkedBlockingQueue<Float> outgoing = new LinkedBlockingQueue<>(64);
     private volatile boolean running = true;
     private volatile LocalSocket socket;
     private volatile Thread writer;
@@ -47,7 +47,8 @@ final class VolumeLink {
 
     /** The phone's media volume, 0..1: iOS's own follows it. */
     void set(float volume) {
-        outgoing.offer(volume);
+        if (!Float.isFinite(volume)) return;
+        while (!outgoing.offer(volume)) outgoing.poll();
     }
 
     void start() {
@@ -59,6 +60,8 @@ final class VolumeLink {
         running = false;
         LocalSocket s = socket;
         if (s != null) {
+            try { s.shutdownInput(); } catch (IOException ignored) { }
+            try { s.shutdownOutput(); } catch (IOException ignored) { }
             try { s.close(); } catch (IOException ignored) { }
         }
         Thread w = writer;
@@ -74,6 +77,8 @@ final class VolumeLink {
             Thread w = null;
             try {
                 s.connect(new LocalSocketAddress(path, LocalSocketAddress.Namespace.FILESYSTEM));
+                if (s.getPeerCredentials().getUid() != android.os.Process.myUid())
+                    throw new IOException("another user's socket: " + path);
                 attempt = 0;
                 socket = s;
                 outgoing.clear();  // a step of a link that went is not this link's
@@ -87,8 +92,10 @@ final class VolumeLink {
                     java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(record).order(java.nio.ByteOrder.LITTLE_ENDIAN);
                     int magic = b.getInt();
                     float volume = b.getFloat();
-                    if (magic == MAGIC) listener.onVolume(volume, false);
-                    else if (magic == REPLAY) listener.onVolume(volume, true);
+                    if (Float.isFinite(volume)) {
+                        if (magic == MAGIC) listener.onVolume(volume, false);
+                        else if (magic == REPLAY) listener.onVolume(volume, true);
+                    }
                 }
             } catch (IOException e) {
                 // Not up yet, or gone: try again.

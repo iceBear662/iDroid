@@ -442,10 +442,16 @@ func plainMappings(b []byte) ([]mapping, error) {
 }
 
 func applySlideV5(b []byte, m mapping) (int, error) {
-	if m.sfoff > uint64(len(b)) {
+	if m.foff > uint64(len(b)) || m.size > uint64(len(b))-m.foff {
+		return 0, fmt.Errorf("mapping out of range (mapping at %#x)", m.addr)
+	}
+	if m.sfoff > uint64(len(b)) || m.sfsize > uint64(len(b))-m.sfoff {
 		return 0, fmt.Errorf("slide info out of range (mapping at %#x)", m.addr)
 	}
 	s := b[m.sfoff:]
+	if m.sfsize > 0 {
+		s = b[m.sfoff : m.sfoff+m.sfsize]
+	}
 	if len(s) < 24 {
 		return 0, fmt.Errorf("short slide info (mapping at %#x)", m.addr)
 	}
@@ -453,19 +459,27 @@ func applySlideV5(b []byte, m mapping) (int, error) {
 	if version != 5 {
 		return 0, fmt.Errorf("slide info v%d not handled (mapping at %#x)", version, m.addr)
 	}
+	if count > 0 && pageSize == 0 {
+		return 0, fmt.Errorf("slide info has zero page size (mapping at %#x)", m.addr)
+	}
 	if uint64(count)*2+24 > uint64(len(s)) {
 		return 0, fmt.Errorf("slide info page table out of range (mapping at %#x)", m.addr)
 	}
 	valueAdd := le.Uint64(s[16:])
+	mapEnd := m.foff + m.size
 	fixed := 0
 	for page := uint32(0); page < count; page++ {
 		start := le.Uint16(s[24+page*2:])
 		if start == pageAttrNoRebase {
 			continue
 		}
-		loc := m.foff + uint64(page)*uint64(pageSize) + uint64(start)
+		pageOff := uint64(page) * uint64(pageSize)
+		if pageOff > m.size || uint64(start) > m.size-pageOff {
+			return fixed, fmt.Errorf("rebase chain out of range (mapping at %#x)", m.addr)
+		}
+		loc := m.foff + pageOff + uint64(start)
 		for {
-			if loc > uint64(len(b)) || uint64(len(b))-loc < 8 {
+			if loc < m.foff || loc > mapEnd || mapEnd-loc < 8 {
 				return fixed, fmt.Errorf("rebase chain out of range (mapping at %#x)", m.addr)
 			}
 			raw := le.Uint64(b[loc:])
@@ -482,7 +496,11 @@ func applySlideV5(b []byte, m mapping) (int, error) {
 			if next == 0 {
 				break
 			}
-			loc += next * 8
+			step := next * 8
+			if step > mapEnd-loc {
+				return fixed, fmt.Errorf("rebase chain out of range (mapping at %#x)", m.addr)
+			}
+			loc += step
 		}
 	}
 	return fixed, nil
@@ -598,14 +616,19 @@ func emptySlotCheck(b []byte, off, start, end uint64) uint32 {
 		return 0
 	}
 	next := target(off-4, bne)
-	if next < start || next+4 > end {
+	if next < start || next >= end || end-next < 4 {
 		return 0
 	}
 	cbz := le.Uint32(b[next:])
 	if cbz&branchCondMask != cbzX9 {
 		return 0
 	}
-	return cbz64(off, 17, target(next, cbz))
+	miss := target(next, cbz)
+	delta := int64(miss - off)
+	if delta < -(1<<20) || delta >= (1<<20) || delta&3 != 0 {
+		return 0
+	}
+	return cbz64(off, 17, miss)
 }
 
 // plainLdapr is LDAPR's LDAR, or 0 where w is no LDAPR.
@@ -721,7 +744,7 @@ func rewriteImage(b []byte, m mapping, h uint64, o Options) int {
 		nsects := uint64(le.Uint32(b[lc+64:]))
 		for s := lc + 72; s+80 <= lc+size && nsects > 0; s, nsects = s+80, nsects-1 {
 			addr, ssize, flags := le.Uint64(b[s+32:]), le.Uint64(b[s+40:]), le.Uint32(b[s+64:])
-			if flags&(sectInstrPure|sectInstrSome) == 0 || addr < m.addr || addr+ssize > m.addr+m.size {
+			if flags&(sectInstrPure|sectInstrSome) == 0 || addr < m.addr || addr-m.addr > m.size || ssize > m.size-(addr-m.addr) {
 				continue
 			}
 			from := m.foff + addr - m.addr
@@ -1462,7 +1485,7 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 			}
 			for _, m := range plain {
 				for _, a := range at {
-					if m.initp&4 != 0 && a >= m.addr && a+32 <= m.addr+m.size {
+					if m.initp&4 != 0 && a >= m.addr && m.size >= 32 && a-m.addr <= m.size-32 {
 						rewriteImage(b, m, m.foff+a-m.addr, Options{SoftPacga: true})
 					}
 				}

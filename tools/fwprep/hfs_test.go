@@ -228,6 +228,84 @@ func TestSparseBundleUnreadableBand(t *testing.T) {
 	}
 }
 
+func TestSparseNegativeOffset(t *testing.T) {
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "bands"), 0o755)
+	os.WriteFile(filepath.Join(dir, "Info.plist"), []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>diskimage-bundle-type</key><string>com.apple.diskimage.sparsebundle</string>
+<key>band-size</key><integer>4096</integer>
+<key>size</key><integer>8192</integer>
+</dict></plist>`), 0o644)
+	b, err := openSparseBundle(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	p := make([]byte, 16)
+	if _, err := b.ReadAt(p, -1); err == nil {
+		t.Fatal("sparseBundle accepted negative offset")
+	}
+
+	head := make([]byte, sparseHeader)
+	copy(head, "sprs")
+	binary.BigEndian.PutUint32(head[4:], 3)
+	binary.BigEndian.PutUint32(head[8:], 8)
+	binary.BigEndian.PutUint32(head[16:], 16)
+	s, err := openSparseImage(bytes.NewReader(head), int64(len(head)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReadAt(p, -1); err == nil {
+		t.Fatal("sparseImage accepted negative offset")
+	}
+}
+
+func TestDecmpfsShortResourceRead(t *testing.T) {
+	attr := decmpfsAttr(10, 4, nil)
+	full := tableFork([][]byte{[]byte("abcd")})
+	var out bytes.Buffer
+	if err := decmpfsWrite(&out, attr, bytes.NewReader(full[:len(full)-1]), int64(len(full))); err == nil {
+		t.Fatal("truncated resource fork decoded without error")
+	}
+	if err := decmpfsWrite(&out, attr, bytes.NewReader(full[:4]), int64(len(full))); err == nil {
+		t.Fatal("truncated offset table decoded without error")
+	}
+}
+
+func TestHFSGuardrails(t *testing.T) {
+	// Malformed B-tree leaf with record count larger than the node must return an error, not panic.
+	buf := make([]byte, 1024)
+	binary.BigEndian.PutUint32(buf[24:], 1)       // firstLeafNode = 1
+	binary.BigEndian.PutUint16(buf[32:], 512)     // nodeSize = 512
+	binary.BigEndian.PutUint32(buf[36:], 2)       // totalNodes = 2
+	buf[512+8] = 0xff                             // kind = -1 (leaf)
+	binary.BigEndian.PutUint16(buf[512+10:], 300) // count exceeding 512-byte node
+	v := &hfsVolume{disk: bytes.NewReader(buf), size: int64(len(buf)), blockSize: 512}
+	fk := &hfsFork{v: v, size: int64(len(buf)), extents: []hfsExtent{{start: 0, count: 2}}}
+	if err := hfsWalkLeaves(fk, func(key, data []byte) error { return nil }); err == nil {
+		t.Fatal("malformed B-tree record count accepted")
+	}
+
+	// Negative attribute fork size must return an error instead of panicking in make().
+	badAttr := &hfsAttr{name: "bad", fork: &hfsFork{v: v, size: -1}}
+	if _, err := badAttr.attrValue(); err == nil {
+		t.Fatal("negative attribute fork size accepted")
+	}
+
+	// Cyclic folder tree in hfsUnpack.need must terminate instead of overflowing the stack.
+	u := &hfsUnpack{
+		v: v,
+		children: map[uint32][]*hfsEntry{
+			hfsRootID: {{id: 3, parent: hfsRootID, name: "a", folder: true}},
+			3:         {{id: hfsRootID, parent: 3, name: "loop", folder: true}},
+		},
+	}
+	if got := u.need(nil); got != 8192 {
+		t.Fatalf("cyclic need = %d, want 8192", got)
+	}
+}
+
 func TestFinderInfoHiddenFields(t *testing.T) {
 	fi := make([]byte, 32)
 	binary.BigEndian.PutUint32(fi[20:], 12345) // date added only

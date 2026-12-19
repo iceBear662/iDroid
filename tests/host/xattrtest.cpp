@@ -90,6 +90,15 @@ int main() {
   if (sfd >= 0) {
     check(darwin::set_owner(nullptr, sfd, 0, 1) == 0, "set_owner(fd) on Unix socket");
     check(darwin::set_guest_flags(nullptr, sfd, 0x20) == 0, "set_guest_flags(fd) on Unix socket");
+    struct stat sst{};
+    check(fstat(sfd, &sst) == 0, "fstat Unix socket");
+    if (S_ISSOCK(sst.st_mode)) {
+      sst.st_uid = 12345;
+      sst.st_gid = 12345;
+      darwin::apply_guest_mode(sst, nullptr, sfd);
+      check(S_ISSOCK(sst.st_mode) && sst.st_uid == 0 && sst.st_gid == 0,
+            "apply_guest_mode(fd) on Unix socket uses default owner and keeps mode");
+    }
     struct sockaddr_un addr {};
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof addr.sun_path, "%s", sock);
@@ -129,6 +138,15 @@ int main() {
   if (fd >= 0) close(fd);
   check(darwin::set_owner(lnk, -1, 0, 1, false) == 0, "set_owner(nofollow) on symlink");
   check(darwin::set_guest_flags(lnk, -1, 0x20, false) == 0, "set_guest_flags(nofollow) on symlink");
+  struct stat lnk_st{};
+  check(lstat(lnk, &lnk_st) == 0, "lstat symlink");
+  if (S_ISLNK(lnk_st.st_mode)) {
+    lnk_st.st_uid = 12345;
+    lnk_st.st_gid = 12345;
+    darwin::apply_guest_mode(lnk_st, lnk, -1, false);
+    check(S_ISLNK(lnk_st.st_mode) && lnk_st.st_uid == 0 && lnk_st.st_gid == 0,
+          "apply_guest_mode on symlink uses default owner and keeps mode");
+  }
 
   // Restrictive guest modes (e.g. 0440 read-only package files) keep host files owner-writable,
   // allowing subsequent set_owner xattr updates and persisting 0440 across stat/apply_guest_mode.

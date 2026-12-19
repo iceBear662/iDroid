@@ -150,6 +150,7 @@ static unsigned level(double value) {
     // As the phone's filter connects. GameControllerIO is loaded by that filter, in no fixed
     // order with this one.
     void *io = dlopen("/System/Library/PrivateFrameworks/GameControllerIO.framework/GameControllerIO", RTLD_NOW);
+    if (!io) return;
     NSXPCInterface *(*server)(void) = dlsym(io, "GCDriverServerInterface");
     NSXPCInterface *(*client)(void) = dlsym(io, "GCDriverClientInterface");
     if (!server || !client) return;

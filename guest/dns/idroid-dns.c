@@ -198,7 +198,10 @@ static void reply(struct Query* q) {
     }
   }
   out[7] = (uint8_t)count;
-  sendto(q->fd, out, len, 0, (struct sockaddr*)&q->from, q->from_len);
+  ssize_t sent;
+  do {
+    sent = sendto(q->fd, out, len, 0, (struct sockaddr*)&q->from, q->from_len);
+  } while (sent < 0 && errno == EINTR);
 }
 
 // 1 where the server is listening.

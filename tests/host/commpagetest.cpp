@@ -147,6 +147,7 @@ bool cluster_pages_match(const cpu_topo::Info& topo) {
 int main() {
   test_fast_time_scale();
   test_order();
+  commpage::quiescent_tick();  // safe no-op before install()
   commpage::install();
   check(g_fast_time_mode == 1, "fast_time is active on this host counter rate");
   check(!memcmp(reinterpret_cast<void*>(vm::kCommpage), "commpage 64-bit", 16) &&
@@ -220,8 +221,8 @@ int main() {
       return pol;
     };
     const cpu_topo::Policy het_pols[] = {make_pol(1800000, "0-3"), make_pol(2800000, "4-7")};
-    cpu_topo::g_initialized = true;
     cpu_topo::g_info = cpu_topo::classify(8, het_pols, 2);
+    cpu_topo::g_init_state.store(2, std::memory_order_release);
     commpage::install();
     const bool het_ok = cluster_pages_match(cpu_topo::g_info);
 

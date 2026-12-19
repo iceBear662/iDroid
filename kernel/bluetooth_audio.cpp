@@ -52,8 +52,23 @@ constexpr unsigned buffer(unsigned ring, unsigned slot) {
   return (ring == kTx ? 16384 : 32768) + slot * kBuffer;
 }
 
+bool fill_random(void* dst, size_t len) {
+  auto* p = static_cast<uint8_t*>(dst);
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = getrandom(p + done, len - done, 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    done += static_cast<size_t>(n);
+  }
+  return true;
+}
+
 bool generate(Id& id) {
-  return getrandom(id.data(), id.size(), 0) == sizeof id && id != Id{};
+  return fill_random(id.data(), id.size()) && id != Id{};
 }
 
 struct Pipe {
@@ -189,7 +204,10 @@ Sys Channel::sync(unsigned mode) {
       if (!length || length > kBuffer || bounds[0] > kBuffer - length || bounds[1] != length)
         return Sys::fail(d::EINVAL_);
       if (!copy_in(packet, address + buffer(kTx, tx) + bounds[0], length)) return Sys::fail(d::EFAULT_);
-      ssize_t n = send(fd, packet, length, MSG_NOSIGNAL | MSG_DONTWAIT);
+      ssize_t n;
+      do {
+        n = send(fd, packet, length, MSG_NOSIGNAL | MSG_DONTWAIT);
+      } while (n < 0 && errno == EINTR);
       if (n < 0) return Sys::fail(d::err(errno));
       tx = next(tx);
     }
@@ -200,7 +218,10 @@ Sys Channel::sync(unsigned mode) {
       return Sys::fail(d::EINVAL_);
     rx = head;
     while (next(tail) != rx) {
-      ssize_t n = recv(fd, packet, kBuffer, MSG_DONTWAIT | MSG_TRUNC);
+      ssize_t n;
+      do {
+        n = recv(fd, packet, kBuffer, MSG_DONTWAIT | MSG_TRUNC);
+      } while (n < 0 && errno == EINTR);
       if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
       if (n < 0) return Sys::fail(d::err(errno));
       if (n == 0 || n > kBuffer) return Sys::fail(d::EPIPE_);
@@ -239,7 +260,7 @@ Sys open_channel(bool server, const uint64_t* a) {
   if (key == Id{} || key != pipe->key[request.port] || request.instance == Id{} ||
       request.instance != pipe->instance) return Sys::fail(d::EACCES_);
   if (channel.fd >= 0) return Sys::fail(d::EBUSY_);
-  if (getrandom(&request.guard, sizeof request.guard, 0) != sizeof request.guard) return Sys::fail(d::EIO_);
+  if (!fill_random(&request.guard, sizeof request.guard)) return Sys::fail(d::EIO_);
   if (!copy_out(a[0] + offsetof(Open, guard), &request.guard, sizeof request.guard)) return Sys::fail(d::EFAULT_);
   int fd;
   if (server) {
@@ -294,7 +315,7 @@ Sys run(bool server, int n, const uint64_t* a, uint64_t& release) {
     if (init.version != 1) return Sys::fail(d::ENOTSUP_);
     auto* entry = descriptor(-1);
     if (!entry) return Sys::fail(d::EMFILE_);
-    if (getrandom(&init.guard, sizeof init.guard, 0) != sizeof init.guard) return Sys::fail(d::EIO_);
+    if (!fill_random(&init.guard, sizeof init.guard)) return Sys::fail(d::EIO_);
     if (!copy_out(a[0], &init, sizeof init)) return Sys::fail(d::EFAULT_);
     int ctl = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (ctl < 0) return Sys::fail(d::err(errno));

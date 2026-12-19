@@ -9,6 +9,7 @@
 // (the app's package carries it as lib/arm64-v8a/libidroidrelay.so, a file any user may run).
 // It connects to the app's socket and ends when either side does.
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -73,6 +74,7 @@ static int carry(int from, int to) {
   }
   for (struct cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
     if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+    if (c->cmsg_len < CMSG_LEN(0)) continue;
     int count = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
     for (int i = 0; i < count; ++i) {
       int fd;
@@ -88,7 +90,14 @@ int main(int argc, char** argv) {
     fprintf(stderr, "usage: %s FD\n", argv[0]);
     return 2;
   }
-  int host = atoi(argv[1]);
+  char* end = NULL;
+  errno = 0;
+  long parsed = strtol(argv[1], &end, 10);
+  if (errno != 0 || end == argv[1] || *end != '\0' || parsed < 0 || parsed > INT_MAX) {
+    fprintf(stderr, "usage: %s FD\n", argv[0]);
+    return 2;
+  }
+  int host = (int)parsed;
   struct sockaddr_un sa = {0};
   sa.sun_family = AF_UNIX;
   const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
@@ -97,7 +106,10 @@ int main(int argc, char** argv) {
   for (;;) {  // until the app is there, for as long as the host is
     int app = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (app < 0) return 1;
-    if (connect(app, (struct sockaddr*)&sa, length) == 0) {
+    int connected;
+    do connected = connect(app, (struct sockaddr*)&sa, length);
+    while (connected < 0 && errno == EINTR);
+    if (connected == 0) {
       struct pollfd p[2] = {{host, POLLIN, 0}, {app, POLLIN, 0}};
       int up = 1;
       while (up) {
@@ -117,7 +129,7 @@ int main(int argc, char** argv) {
     const int why = errno;
     close(app);
     struct pollfd p = {host, 0, 0};
-    if (poll(&p, 1, 500) > 0 && p.revents & (POLLHUP | POLLERR)) return 0;
+    if (poll(&p, 1, 500) > 0 && p.revents & (POLLHUP | POLLERR | POLLNVAL)) return 0;
     if (why != ECONNREFUSED && why != ENOENT && why != EAGAIN) {
       fprintf(stderr, "display relay: connect: %s\n", strerror(why));
       return 4;

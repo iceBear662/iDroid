@@ -110,7 +110,27 @@ struct PadOutput {
 } g_outputs[kGamepads];
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
+// Keep the statically initialized fallback independent of the object
+// passed to pthread_cond_init, including if attribute setup fails.
+pthread_cond_t g_realtime_cond = PTHREAD_COND_INITIALIZER;
+pthread_cond_t g_monotonic_cond;
+pthread_once_t g_cond_once = PTHREAD_ONCE_INIT;
+clockid_t g_cond_clock = CLOCK_REALTIME;
+
+void init_panel_cond() {
+  pthread_condattr_t attr;
+  if (pthread_condattr_init(&attr) != 0) return;
+  if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+      pthread_cond_init(&g_monotonic_cond, &attr) == 0) {
+    g_cond_clock = CLOCK_MONOTONIC;
+  }
+  pthread_condattr_destroy(&attr);
+}
+
+pthread_cond_t* panel_cond() {
+  pthread_once(&g_cond_once, init_panel_cond);
+  return g_cond_clock == CLOCK_MONOTONIC ? &g_monotonic_cond : &g_realtime_cond;
+}
 uint32_t g_changes = 0;  // changed() calls (under g_lock)
 uint32_t g_host_changes = 0;  // those of pictures the GPU's host shows itself (under g_lock)
 std::atomic<bool (*)(Picture*)> g_scanout_lock{nullptr};
@@ -126,7 +146,7 @@ struct BrightnessShared {
 BrightnessShared* g_brightness_shm = nullptr;
 // The panel listener (serve_client) often runs in a guest that called start(), not in the
 // first process where init_brightness() ran. Each process that serves IDPW needs its own
-// watcher to copy shm into that process's g_brightness and wake its g_cond.
+// watcher to copy shm into that process's g_brightness and wake its panel condition variable.
 std::atomic<bool> g_brightness_watch_started{false};
 uint32_t g_sensor_us[kSensors + 1] = {};  // by Sensor: how often iOS wants its samples, 0 none (under g_lock)
 uint32_t g_cursor_img_seq = 0;  // under g_lock
@@ -184,7 +204,7 @@ void* touch_main(void* arg) {
     } else if (magic == kTimeSampleMagic) {
       pthread_mutex_lock(&g_lock);
       client->sample_clock = true;
-      pthread_cond_broadcast(&g_cond);
+      pthread_cond_broadcast(panel_cond());
       pthread_mutex_unlock(&g_lock);
       continue;
     } else if (magic == kPointerMagic) {
@@ -284,7 +304,7 @@ void* touch_main(void* arg) {
     } else if (magic == kCursorOptInMagic) {
       pthread_mutex_lock(&g_lock);
       client->wants_cursor = w[0] != 0;
-      pthread_cond_broadcast(&g_cond);
+      pthread_cond_broadcast(panel_cond());
       pthread_mutex_unlock(&g_lock);
       continue;
     } else {
@@ -298,7 +318,7 @@ void* touch_main(void* arg) {
   if (InputSink sink = g_sink.load()) sink(ended);
   pthread_mutex_lock(&g_lock);
   client->gone = true;
-  pthread_cond_broadcast(&g_cond);
+  pthread_cond_broadcast(panel_cond());
   pthread_mutex_unlock(&g_lock);
   return nullptr;
 }
@@ -446,7 +466,7 @@ void* serve_client(void* arg) {
           changed_pad() != kGamepads || changed_led() != kKeyboards) break;
 
       if (g_changes == seen) {
-        pthread_cond_wait(&g_cond, &g_lock);
+        pthread_cond_wait(panel_cond(), &g_lock);
         continue;
       }
       if (!client.host_shown && g_changes - seen == g_host_changes - seen_host) {
@@ -459,11 +479,12 @@ void* serve_client(void* arg) {
       const uint64_t rem_us = pacer.wait_us(now, cap_fps);
       if (rem_us > 0) {
         struct timespec until;
-        clock_gettime(CLOCK_REALTIME, &until);
+        pthread_cond_t* cond = panel_cond();
+        clock_gettime(g_cond_clock, &until);
         const uint64_t rem_ns = rem_us * 1000ULL;
         until.tv_sec += static_cast<time_t>((until.tv_nsec + rem_ns) / 1000000000ULL);
         until.tv_nsec = static_cast<long>((until.tv_nsec + rem_ns) % 1000000000ULL);
-        pthread_cond_timedwait(&g_cond, &g_lock, &until);
+        pthread_cond_timedwait(cond, &g_lock, &until);
         continue;
       }
       scan_cap_fps = cap_fps;
@@ -971,6 +992,7 @@ std::atomic<bool> g_torch_stop{false};
 void* torch_cmd_watch(void* arg) {
   const int wake = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   auto* gen = torch::cmd_generation();
+  if (!gen) return nullptr;
   uint32_t seen = g_torch_watch_start_gen;
   if (torch::desired(nullptr, nullptr, nullptr)) {
     const uint64_t one = 1;
@@ -1064,7 +1086,11 @@ int listen_unix(const char* path, const char* name, int backlog) {
   char lock_path[sizeof addr.sun_path + 8];
   snprintf(lock_path, sizeof lock_path, "%s.lock", path);
   const int lock = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-  if (lock < 0 || flock(lock, LOCK_EX) != 0) {
+  int flock_rc = -1;
+  if (lock >= 0) {
+    do { flock_rc = flock(lock, LOCK_EX); } while (flock_rc != 0 && errno == EINTR);
+  }
+  if (lock < 0 || flock_rc != 0) {
     logf("ikernel: %s link: cannot lock %s: errno %d", name, lock_path, errno);
     if (lock >= 0) close(lock);
     return -1;
@@ -1257,7 +1283,9 @@ void* volume_main(void* arg) {
       // One process at a time: the check and the unlink would race otherwise.
       std::string lock_path = std::string(g_volume_socket) + ".lock";
       int lf = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-      if (lf >= 0) flock(lf, LOCK_EX);
+      if (lf >= 0) {
+        while (flock(lf, LOCK_EX) != 0 && errno == EINTR) {}
+      }
       bool taken = bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0;
       if (!taken && errno == EADDRINUSE) {
         struct stat st{};
@@ -1299,18 +1327,50 @@ void* volume_main(void* arg) {
   uint8_t record[8];
   uint8_t last[8];  // the guest's latest, for a client that comes
   bool have_last = false;
-  uint8_t pending[8];  // what the app's socket could not take yet
-  bool have_pending = false;
   uint8_t inrec[8];    // from the app, kept while it is partial
   int have_in = 0;
+  // SOCK_STREAM can accept only a prefix. Finish that frame before
+  // publishing the latest level. Never queue more than two frames.
+  uint8_t pending[2][sizeof record];
+  size_t sent = 0;
+  int queued = 0;
+  auto disconnect = [&] {
+    if (client >= 0) close(client);
+    client = -1;
+    sent = 0;
+    queued = have_in = 0;
+  };
+  auto flush = [&] {
+    while (queued) {
+      const ssize_t w = send(client, pending[0] + sent, sizeof record - sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (w < 0 && errno == EINTR) continue;
+      if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+      if (w <= 0) {
+        disconnect();
+        return;
+      }
+      sent += static_cast<size_t>(w);
+      if (sent == sizeof record) {
+        sent = 0;
+        if (--queued) memcpy(pending[0], pending[1], sizeof record);
+      }
+    }
+  };
+  auto publish = [&](const uint8_t* frame) {
+    const int slot = sent ? 1 : 0;
+    memcpy(pending[slot], frame, sizeof record);
+    queued = slot + 1;
+    flush();
+  };
   while (true) {
     polled_client = client;
     pollfd fds[3] = {{in, POLLIN, 0}, {ls, POLLIN, 0},
-                     {client, static_cast<short>(POLLIN | POLLHUP | POLLERR | (have_pending ? POLLOUT : 0)), 0}};
+                     {client, static_cast<short>(POLLIN | POLLHUP | POLLERR | (queued ? POLLOUT : 0)), 0}};
     if (poll(fds, 3, -1) < 0) {
       if (errno == EINTR) continue;
       break;
     }
+    if (fds[0].revents & POLLNVAL) break;
     if (ls >= 0 && (fds[1].revents & POLLIN)) {
       int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
       if (fd >= 0) {
@@ -1320,10 +1380,8 @@ void* volume_main(void* arg) {
         if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 || peer.uid != getuid()) {
           close(fd);
         } else {
-          if (client >= 0) close(client);
+          disconnect();
           client = fd;
-          have_pending = false;  // what the last client could not take is not this one's
-          have_in = 0;
           fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
           // What iOS has now: a link that comes back must not wait for a change. Marked as
           // the replay, for the app to drop it if the phone's volume is the newer one.
@@ -1332,7 +1390,7 @@ void* volume_main(void* arg) {
             memcpy(replay, &kVolumeReplayMagic, sizeof kVolumeReplayMagic);
             memcpy(replay + sizeof kVolumeReplayMagic, last + sizeof kVolumeReplayMagic,
                    sizeof replay - sizeof kVolumeReplayMagic);
-            send(client, replay, sizeof replay, MSG_DONTWAIT | MSG_NOSIGNAL);
+            publish(replay);
           }
         }
       }
@@ -1340,7 +1398,7 @@ void* volume_main(void* arg) {
     if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
       ssize_t n = read(in, record, sizeof record);
       if (n == 0) break;  // the driver closed the device: nothing left to relay
-      if (n < 0 && errno != EAGAIN && errno != EINTR) continue;
+      if (n < 0 && errno != EAGAIN && errno != EINTR) break;
       if (n == static_cast<ssize_t>(sizeof record)) {
         uint32_t magic;
         memcpy(&magic, record, 4);
@@ -1348,21 +1406,7 @@ void* volume_main(void* arg) {
           memcpy(last, record, sizeof last);
           have_last = true;
         }
-        // Never wait on the app: a record it cannot take now is the app's to miss, not the
-        // driver's to stall on.
-        if (magic == kVolumeMagic) {
-          if (send(client, record, sizeof record, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-              memcpy(pending, record, sizeof pending);  // sent when the socket takes it
-              have_pending = true;
-            } else {
-              close(client);
-              client = -1;
-            }
-          } else {
-            have_pending = false;  // this one is newer than what waited
-          }
-        }
+        if (magic == kVolumeMagic && client >= 0) publish(record);
       }
     }
     if (client >= 0 && client == polled_client && (fds[2].revents & POLLIN)) {
@@ -1383,18 +1427,12 @@ void* volume_main(void* arg) {
           have_in = 0;
         }
       } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-        close(client);
-        client = -1;
-        have_in = 0;
+        disconnect();
       }
     }
-    if (client >= 0 && client == polled_client && have_pending && (fds[2].revents & POLLOUT)) {
-      if (send(client, pending, sizeof pending, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0) have_pending = false;
-    }
-    if (client >= 0 && client == polled_client && (fds[2].revents & (POLLHUP | POLLERR))) {
-      close(client);  // the client the poll looked at, not one taken since
-      client = -1;
-    }
+    if (client >= 0 && client == polled_client && queued && (fds[2].revents & POLLOUT)) flush();
+    if (client >= 0 && client == polled_client && (fds[2].revents & (POLLHUP | POLLERR | POLLNVAL)))
+      disconnect();
   }
   if (client >= 0) close(client);
   {
@@ -1596,8 +1634,15 @@ bool serve_torch(const char* path) {
     unlink(path);
     return false;
   }
+  auto* gen = torch::cmd_generation();
+  if (!gen) {
+    close(wake);
+    close(fd);
+    unlink(path);
+    return false;
+  }
   g_torch_stop.store(false, std::memory_order_release);
-  g_torch_watch_start_gen = torch::cmd_generation()->load(std::memory_order_acquire);
+  g_torch_watch_start_gen = gen->load(std::memory_order_acquire);
   g_torch_listener = fd;
   g_torch_wake = wake;
   pthread_t wt;
@@ -1813,7 +1858,7 @@ void* brightness_watch(void*) {
     pthread_mutex_lock(&g_lock);
     if (g_brightness != value) {
       g_brightness = value;
-      pthread_cond_broadcast(&g_cond);
+      pthread_cond_broadcast(panel_cond());
       static int logged;
       if ((logged++ % 20) == 0)
         logf("ikernel: brightness: panel %.3f",
@@ -1825,13 +1870,14 @@ void* brightness_watch(void*) {
 
 void ensure_brightness_watch() {
   if (!g_brightness_shm || g_brightness_watch_started.load(std::memory_order_acquire)) return;
-  static uint64_t retry_at = 0;
-  if (retry_at && now_ms() < retry_at) return;
+  static std::atomic<uint64_t> retry_at{0};
+  const uint64_t until = retry_at.load(std::memory_order_acquire);
+  if (until && now_ms() < until) return;
   if (g_brightness_watch_started.exchange(true)) return;
   pthread_t wt;
   const int err = create_host_thread(&wt, nullptr, brightness_watch, nullptr);
   if (err != 0) {
-    retry_at = now_ms() + 1000;
+    retry_at.store(now_ms() + 1000, std::memory_order_release);
     g_brightness_watch_started.store(false, std::memory_order_release);
     logf("ikernel: brightness: cannot start watcher: errno %d", err);
     return;
@@ -1853,7 +1899,7 @@ void brightness(uint32_t slider) {
     pthread_mutex_lock(&g_lock);
     if (g_brightness != value) {
       g_brightness = value;
-      pthread_cond_broadcast(&g_cond);
+      pthread_cond_broadcast(panel_cond());
     }
     pthread_mutex_unlock(&g_lock);
     return;
@@ -1867,7 +1913,7 @@ void brightness(uint32_t slider) {
 void power(bool on) {
   pthread_mutex_lock(&g_lock);
   g_power = on;
-  pthread_cond_broadcast(&g_cond);
+  pthread_cond_broadcast(panel_cond());
   pthread_mutex_unlock(&g_lock);
 }
 
@@ -1877,7 +1923,7 @@ void keyboard_leds(unsigned slot, int source, uint32_t mask) {
   if (output.owner != source || output.mask != mask) {
     bool pending = source >= 0 && (output.owner == source || mask != 0);
     output = {source, mask, pending};
-    if (pending) pthread_cond_broadcast(&g_cond);
+    if (pending) pthread_cond_broadcast(panel_cond());
   }
   pthread_mutex_unlock(&g_lock);
 }
@@ -1890,7 +1936,7 @@ void gamepad_owner(unsigned slot, int source, uint32_t generation) {
   p = {source, generation, lights};
   if (lights) {
     p.send_lights = true;
-    pthread_cond_broadcast(&g_cond);
+    pthread_cond_broadcast(panel_cond());
   }
   pthread_mutex_unlock(&g_lock);
 }
@@ -1898,14 +1944,14 @@ void gamepad_owner(unsigned slot, int source, uint32_t generation) {
 void gamepad_color(unsigned slot, uint32_t rgb) {
   pthread_mutex_lock(&g_lock);
   g_outputs[slot].color = rgb & 0xffffff;
-  pthread_cond_broadcast(&g_cond);
+  pthread_cond_broadcast(panel_cond());
   pthread_mutex_unlock(&g_lock);
 }
 
 void gamepad_motion(unsigned slot, bool enabled) {
   pthread_mutex_lock(&g_lock);
   g_outputs[slot].motion = enabled;
-  pthread_cond_broadcast(&g_cond);
+  pthread_cond_broadcast(panel_cond());
   pthread_mutex_unlock(&g_lock);
 }
 
@@ -1925,7 +1971,7 @@ void gamepad_motor(unsigned slot, uint32_t report) {
     p.motors = (p.motors & ~(255u << index * 8)) | amplitude << index * 8;
   }
   p.send_motors = true;
-  pthread_cond_broadcast(&g_cond);
+  pthread_cond_broadcast(panel_cond());
   pthread_mutex_unlock(&g_lock);
 }
 
@@ -1936,7 +1982,7 @@ void player_light(unsigned slot, uint32_t mask, uint32_t value) {
   if (lights != p.lights) {
     p.lights = lights;
     p.send_lights = true;
-    pthread_cond_broadcast(&g_cond);
+    pthread_cond_broadcast(panel_cond());
   }
   pthread_mutex_unlock(&g_lock);
 }
@@ -1944,7 +1990,7 @@ void player_light(unsigned slot, uint32_t mask, uint32_t value) {
 void sensor_interval(Sensor sensor, uint32_t us) {
   pthread_mutex_lock(&g_lock);
   g_sensor_us[sensor] = us;
-  pthread_cond_broadcast(&g_cond);
+  pthread_cond_broadcast(panel_cond());
   pthread_mutex_unlock(&g_lock);
 }
 
@@ -1959,7 +2005,7 @@ void changed(bool shown_by_host) {
   pthread_mutex_lock(&g_lock);
   ++g_changes;
   if (shown_by_host) ++g_host_changes;
-  pthread_cond_broadcast(&g_cond);
+  pthread_cond_broadcast(panel_cond());
   pthread_mutex_unlock(&g_lock);
 }
 
@@ -1972,7 +2018,7 @@ void cursor_image(uint32_t width, uint32_t height, const uint8_t* rgba) {
   g_cursor_h = height;
   g_cursor_rgba.assign(rgba, rgba + bytes);
   ++g_cursor_img_seq;
-  pthread_cond_broadcast(&g_cond);
+  pthread_cond_broadcast(panel_cond());
   pthread_mutex_unlock(&g_lock);
 }
 
@@ -1996,7 +2042,7 @@ void cursor_pos(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t panel_w, 
     g_cursor_pos_hdr[1] = h1;
     g_cursor_pos_hdr[2] = h2;
     ++g_cursor_pos_seq;
-    pthread_cond_broadcast(&g_cond);
+    pthread_cond_broadcast(panel_cond());
   }
   pthread_mutex_unlock(&g_lock);
 }

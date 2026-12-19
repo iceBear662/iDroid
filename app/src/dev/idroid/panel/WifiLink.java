@@ -258,12 +258,7 @@ final class WifiLink {
             } catch (IllegalArgumentException ignored) {
             }
         }
-        if (s != null) {
-            try {
-                s.close();
-            } catch (IOException ignored) {
-            }
-        }
+        if (s != null) closeSocket(s);
         if (t != null) t.interrupt();
     }
 
@@ -751,13 +746,18 @@ final class WifiLink {
 
     private static byte[] parseMac(String s) {
         if (s == null || "02:00:00:00:00:00".equals(s)) return null;
-        String[] parts = s.split(":");
+        String[] parts = s.split(":", -1);
         if (parts.length != 6) return null;
         byte[] out = new byte[6];
-        try {
-            for (int i = 0; i < 6; i++) out[i] = (byte) Integer.parseInt(parts[i], 16);
-        } catch (NumberFormatException e) {
-            return null;
+        for (int i = 0; i < 6; i++) {
+            String part = parts[i];
+            if (part.length() != 2) return null;
+            char c0 = part.charAt(0), c1 = part.charAt(1);
+            if (c0 >= 128 || c1 >= 128) return null;
+            int hi = Character.digit(c0, 16);
+            int lo = Character.digit(c1, 16);
+            if (hi < 0 || lo < 0) return null;
+            out[i] = (byte) ((hi << 4) | lo);
         }
         return out;
     }
@@ -822,8 +822,8 @@ final class WifiLink {
             s.connect(new LocalSocketAddress(socketPath(app).getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
             if (s.getPeerCredentials().getUid() != android.os.Process.myUid())
                 throw new IOException("unexpected wifi socket peer");
-        } catch (IOException e) {
-            s.close();
+        } catch (IOException | RuntimeException e) {
+            closeSocket(s);
             throw e;
         }
         synchronized (lock) {
@@ -861,11 +861,15 @@ final class WifiLink {
                 lock.notifyAll();
             }
         }
-        if (s != null) {
-            try {
-                s.close();
-            } catch (IOException ignored) {
-            }
+        if (s != null) closeSocket(s);
+    }
+
+    private static void closeSocket(LocalSocket s) {
+        try { s.shutdownInput(); } catch (IOException ignored) {}
+        try { s.shutdownOutput(); } catch (IOException ignored) {}
+        try {
+            s.close();
+        } catch (IOException ignored) {
         }
     }
 }

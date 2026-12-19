@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -364,29 +365,89 @@ struct PlaneCopy {
   Walk walk[2];    // in the source's planes (one for an RGB source)
   bool read[2];    // which source planes it reads
 
+  template <bool ten, int n>
+  static inline void sample_row(const uint8_t* row0, const uint8_t* row1, int w, int bpe, uint32_t ay,
+                                int32_t fx, uint32_t* out) {
+    const int x0_raw = fx >> 16;
+    const uint32_t ax = (uint32_t(fx) >> 8) & 0xff;
+    const int x0 = std::clamp(x0_raw, 0, w - 1);
+    const uint8_t* q00 = row0 + uint64_t(x0) * bpe;
+    if (!ax && !ay) {
+      for (int c = 0; c < n; ++c) out[c] = texel(q00, c, ten);
+      return;
+    }
+    const int x1 = std::clamp(x0_raw + 1, 0, w - 1);
+    const uint8_t* q01 = row0 + uint64_t(x1) * bpe;
+    if (!ay) {
+      for (int c = 0; c < n; ++c)
+        out[c] = (texel(q00, c, ten) * (256 - ax) + texel(q01, c, ten) * ax) >> 8;
+      return;
+    }
+    const uint8_t* q10 = row1 + uint64_t(x0) * bpe;
+    const uint8_t* q11 = row1 + uint64_t(x1) * bpe;
+    if (!ax) {
+      for (int c = 0; c < n; ++c)
+        out[c] = (texel(q00, c, ten) * (256 - ay) + texel(q10, c, ten) * ay) >> 8;
+      return;
+    }
+    for (int c = 0; c < n; ++c) {
+      const uint32_t top = (texel(q00, c, ten) * (256 - ax) + texel(q01, c, ten) * ax) >> 8;
+      const uint32_t bottom = (texel(q10, c, ten) * (256 - ax) + texel(q11, c, ten) * ax) >> 8;
+      out[c] = (top * (256 - ay) + bottom * ay) >> 8;
+    }
+  }
+
   // Y'CbCr to RGB without a quarter turn (in particular, a detached video
   // layer). Each source plane stays on one sample row across the output row.
-  // Choose the depth once, and keep the walks and layouts local to the loop.
+  // Hoist row pointers and vertical weights outside the pixel loop.
   template <bool ten>
   void yuv_to_rgb(int first, int last) const {
     const Plane luma = s->pl[0], chroma = s->pl[1], out = d->pl[0];
     const Walk y = walk[0], uv = walk[1];
     const Format dst = d->f;
     const Csc matrix = *k;
-    static constexpr int at[2] = {0, 1};
+    const int count = x1 - x0;
     for (int row = first; row < last; ++row) {
       uint8_t* q = out.p + uint64_t(y0 + row) * out.stride + 4 * x0;
       int64_t lx = y.x0 + y.dyx * row, cx = uv.x0 + uv.dyx * row;
       const int32_t ly = int32_t(y.y0 + y.dyy * row), cy = int32_t(uv.y0 + uv.dyy * row);
-      for (int x = x0; x < x1; ++x, q += 4) {
-        uint32_t in[3];
-        sample(luma, int32_t(lx), ly, at, 1, ten, in);
-        sample(chroma, int32_t(cx), cy, at, 2, ten, in + 1);
-        lx += y.dxx, cx += uv.dxx;
-        q[dst.r] = code8(apply(matrix, 0, in));
-        q[dst.g] = code8(apply(matrix, 1, in));
-        q[dst.b] = code8(apply(matrix, 2, in));
-        q[dst.a] = 255;  // Y'CbCr is opaque, even when laid over another layer.
+
+      const int ly0_raw = ly >> 16;
+      const uint32_t lay = (uint32_t(ly) >> 8) & 0xff;
+      const uint8_t* lrow0 = luma.p + uint64_t(std::clamp(ly0_raw, 0, luma.h - 1)) * luma.stride;
+      const uint8_t* lrow1 = luma.p + uint64_t(std::clamp(ly0_raw + 1, 0, luma.h - 1)) * luma.stride;
+
+      const int cy0_raw = cy >> 16;
+      const uint32_t cay = (uint32_t(cy) >> 8) & 0xff;
+      const uint8_t* crow0 = chroma.p + uint64_t(std::clamp(cy0_raw, 0, chroma.h - 1)) * chroma.stride;
+      const uint8_t* crow1 = chroma.p + uint64_t(std::clamp(cy0_raw + 1, 0, chroma.h - 1)) * chroma.stride;
+
+      const int64_t lx0 = lx >> 16;
+      const bool unit_luma = !lay && y.dxx == (1 << 16) && (lx & 0xffff) == 0 &&
+                             lx0 >= 0 && lx0 + count <= luma.w;
+      if (unit_luma) {
+        const uint8_t* lp = lrow0 + uint64_t(lx0) * luma.bpe;
+        for (int k = 0; k < count; ++k, q += 4, lp += luma.bpe) {
+          uint32_t in[3];
+          in[0] = texel(lp, 0, ten);
+          sample_row<ten, 2>(crow0, crow1, chroma.w, chroma.bpe, cay, int32_t(cx), in + 1);
+          cx += uv.dxx;
+          q[dst.r] = code8(apply(matrix, 0, in));
+          q[dst.g] = code8(apply(matrix, 1, in));
+          q[dst.b] = code8(apply(matrix, 2, in));
+          q[dst.a] = 255;  // Y'CbCr is opaque, even when laid over another layer.
+        }
+      } else {
+        for (int x = x0; x < x1; ++x, q += 4) {
+          uint32_t in[3];
+          sample_row<ten, 1>(lrow0, lrow1, luma.w, luma.bpe, lay, int32_t(lx), in);
+          sample_row<ten, 2>(crow0, crow1, chroma.w, chroma.bpe, cay, int32_t(cx), in + 1);
+          lx += y.dxx, cx += uv.dxx;
+          q[dst.r] = code8(apply(matrix, 0, in));
+          q[dst.g] = code8(apply(matrix, 1, in));
+          q[dst.b] = code8(apply(matrix, 2, in));
+          q[dst.a] = 255;  // Y'CbCr is opaque, even when laid over another layer.
+        }
       }
     }
   }
@@ -490,22 +551,43 @@ void enlarge_yuv8_rows(void* ctx, int first, int last) {
   }
 }
 
-// Same layout, different surfaces, no blending. Copy only visible bytes
-// so that clipped rectangles and row padding outside the layer survive.
-bool copy_exact_rows(const PlaneCopy& c, int rows) {
+// Same layout, no blending. Copy only visible bytes so that clipped rectangles
+// and row padding outside the layer survive. Handles overlapping rows in-place
+// when source and destination share the same plane base and stride.
+bool copy_exact_rows(const PlaneCopy& c, int rows, bool aliased) {
   const Plane& src = c.s->pl[c.plane];
   const Plane& dst = c.d->pl[c.plane];
   const Walk& w = c.walk[c.plane];
   const int width = c.x1 - c.x0;
   constexpr int one = 1 << 16;
-  if (w.dxx == one && w.dyy == one && !w.dxy && !w.dyx && !((w.x0 | w.y0) & (one - 1)) &&
-      w.x0 >= 0 && w.y0 >= 0 && (w.x0 >> 16) + width <= src.w && (w.y0 >> 16) + rows <= src.h) {
-    for (int y = 0; y < rows; ++y)
-      memcpy(dst.p + (c.y0 + y) * dst.stride + c.x0 * dst.bpe,
-             src.p + ((w.y0 >> 16) + y) * src.stride + (w.x0 >> 16) * src.bpe, width * src.bpe);
+  if (src.bpe != dst.bpe || w.dxx != one || w.dyy != one || w.dxy || w.dyx ||
+      ((w.x0 | w.y0) & (one - 1)) || w.x0 < 0 || w.y0 < 0 ||
+      (w.x0 >> 16) + width > src.w || (w.y0 >> 16) + rows > src.h) {
+    return false;
+  }
+  const int sy0 = static_cast<int>(w.y0 >> 16);
+  const int sx0 = static_cast<int>(w.x0 >> 16);
+  const size_t row_bytes = static_cast<size_t>(width) * static_cast<size_t>(src.bpe);
+  if (aliased) {
+    if (src.p != dst.p || src.stride != dst.stride) return false;
+    const uint8_t* s0 = src.p + static_cast<uint64_t>(sy0) * src.stride + static_cast<uint64_t>(sx0) * src.bpe;
+    const uint8_t* d0 = dst.p + static_cast<uint64_t>(c.y0) * dst.stride + static_cast<uint64_t>(c.x0) * dst.bpe;
+    if (d0 == s0) return true;
+    if (d0 > s0) {
+      for (int y = rows - 1; y >= 0; --y)
+        memmove(dst.p + static_cast<uint64_t>(c.y0 + y) * dst.stride + static_cast<uint64_t>(c.x0) * dst.bpe,
+                src.p + static_cast<uint64_t>(sy0 + y) * src.stride + static_cast<uint64_t>(sx0) * src.bpe, row_bytes);
+    } else {
+      for (int y = 0; y < rows; ++y)
+        memmove(dst.p + static_cast<uint64_t>(c.y0 + y) * dst.stride + static_cast<uint64_t>(c.x0) * dst.bpe,
+                src.p + static_cast<uint64_t>(sy0 + y) * src.stride + static_cast<uint64_t>(sx0) * src.bpe, row_bytes);
+    }
     return true;
   }
-  return false;
+  for (int y = 0; y < rows; ++y)
+    memcpy(dst.p + static_cast<uint64_t>(c.y0 + y) * dst.stride + static_cast<uint64_t>(c.x0) * dst.bpe,
+           src.p + static_cast<uint64_t>(sy0 + y) * src.stride + static_cast<uint64_t>(sx0) * src.bpe, row_bytes);
+  return true;
 }
 
 bool try_enlarge_yuv8(const PlaneCopy& c, int rows, bool turn) {
@@ -592,7 +674,18 @@ void copy_rows(void* ctx, int first, int last) {
 
 void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const iosurface::Props& dp, uint8_t* dbase,
           Box to, uint32_t transform, bool over) {
-  const Image s = image_of(sp, sbase), d = image_of(dp, dbase);
+  std::vector<uint8_t> scratch;
+  const uintptr_t sa = reinterpret_cast<uintptr_t>(sbase), da = reinterpret_cast<uintptr_t>(dbase);
+  bool aliased = sbase == dbase ||
+                 (sp.alloc_size && dp.alloc_size &&
+                  sa <= UINTPTR_MAX - sp.alloc_size && da <= UINTPTR_MAX - dp.alloc_size &&
+                  sa < da + dp.alloc_size && da < sa + sp.alloc_size);
+  Image s = image_of(sp, sbase);
+  const Image d = image_of(dp, dbase);
+  const bool inplace_exact_ok =
+      !aliased || !s.yuv() ||
+      (sp.planes[0].offset + static_cast<uint64_t>(s.pl[0].h) * sp.planes[0].bytes_per_row <= sp.planes[1].offset ||
+       sp.planes[1].offset + static_cast<uint64_t>(s.pl[1].h) * sp.planes[1].bytes_per_row <= sp.planes[0].offset);
   const Csc k = csc_for(s, d);
   // The source point (in the source's luma or only plane's pixels) under the destination's
   // point (X, Y): its place in the destination rectangle (0..1 each way), the transform undone,
@@ -640,11 +733,17 @@ void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const ios
     }
     Pool::Fn rows = copy_rows;
     const bool same_format = sp.pixel_format == dp.pixel_format;
-    if (same_format && !c.over && sbase != dbase &&
-        (s.f.kind == Kind::kRgb32 || s.f.kind == Kind::kYuv8) && copy_exact_rows(c, y1 - c.y0))
+    if (same_format && !c.over && (!aliased || inplace_exact_ok) &&
+        (s.f.kind == Kind::kRgb32 || s.f.kind == Kind::kYuv8 || s.f.kind == Kind::kYuv10) &&
+        copy_exact_rows(c, y1 - c.y0, aliased))
       continue;
+    if (aliased) {
+      scratch.assign(sbase, sbase + sp.alloc_size);
+      s = image_of(sp, scratch.data());
+      aliased = false;
+    }
     if (s.f.kind == Kind::kYuv8 && same_format) {
-      if (sbase != dbase && try_enlarge_yuv8(c, y1 - c.y0, transform & kTurn)) continue;
+      if (try_enlarge_yuv8(c, y1 - c.y0, transform & kTurn)) continue;
       rows = dpl ? copy_yuv8_rows<1> : copy_yuv8_rows<0>;
     }
     Pool::run(y1 - c.y0, rows, &c);

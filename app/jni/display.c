@@ -371,7 +371,7 @@ static void* release_worker(void* unused) {
     while (ready < 0 && errno == EINTR);
     if (fds[0].revents & POLLIN) {
       eventfd_t value;
-      eventfd_read(g_release_wake, &value);
+      while (eventfd_read(g_release_wake, &value) < 0 && errno == EINTR) {}
     }
     pthread_mutex_lock(&g_client_lock);
     if (peer >= 0 && (ready < 0 || (fds[1].revents & (failed | POLLRDHUP)))) {
@@ -633,7 +633,8 @@ static void* glass_main(void* arg) {
           struct DisplayPacket budget = {kDisplaySlack, frame.seq, (uint32_t)slack,
                                          (uint32_t)frame.timing.period, (uint32_t)(glass_ns - ready)};
           // Optional and paired by sequence. Losing it cannot lose the swap's timestamp.
-          send(g_client, &budget, sizeof budget, MSG_NOSIGNAL | MSG_DONTWAIT);
+          do sent = send(g_client, &budget, sizeof budget, MSG_NOSIGNAL | MSG_DONTWAIT);
+          while (sent < 0 && errno == EINTR);
         }
       }
       do sent = send(g_client, &packet, sizeof packet, MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -726,7 +727,8 @@ static pthread_cond_t g_committed = PTHREAD_COND_INITIALIZER;
 static int64_t g_pace_end, g_wait_ns, g_commit_deadline;
 static int g_drag, g_matched;
 static uintptr_t g_ticket, g_pending;  // late commits must not unblock a newer transaction
-static void (*g_on_commit)(ASurfaceTransaction*, void*, ASurfaceTransaction_OnCommit);
+typedef void (*SetOnCommit)(ASurfaceTransaction*, void*, ASurfaceTransaction_OnCommit);
+static _Atomic(SetOnCommit) g_on_commit;
 
 static void pace(int64_t period_ns, int64_t duration_ns, int drag) {
   pthread_mutex_lock(&g_pace);
@@ -761,8 +763,10 @@ static void on_commit(void* context, ASurfaceTransactionStats* stats) {
 // Leave buffer handles and acquire fences to recvmsg. Never discard the last frame.
 static int next_is_frame(int fd) {
   struct DisplayPacket next;
-  return recv(fd, &next, sizeof next, MSG_PEEK | MSG_DONTWAIT) == sizeof next &&
-         next.magic == kDisplayFrame;
+  ssize_t n;
+  do n = recv(fd, &next, sizeof next, MSG_PEEK | MSG_DONTWAIT);
+  while (n < 0 && errno == EINTR);
+  return n == (ssize_t)sizeof next && next.magic == kDisplayFrame;
 }
 
 // Listener only. Neither the UI nor the release callbacks need to wait for a commit.
@@ -923,13 +927,14 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     // there for its refresh, and does not replace the frame before it unseen. The others are
     // paced here, by the commit of the frame before.
     if (not_before_ns) ASurfaceTransaction_setDesiredPresentTime(t, not_before_ns);
+    SetOnCommit on_commit_fn = atomic_load_explicit(&g_on_commit, memory_order_acquire);
     pthread_mutex_lock(&g_pace);
-    const int64_t now = g_pace_end && !not_before_ns ? mono_ns() : 0;
+    const int64_t now = g_pace_end && !not_before_ns && on_commit_fn ? mono_ns() : 0;
     uintptr_t ticket = now && now < g_pace_end ? ++g_ticket : 0;
     if (ticket) g_commit_deadline = now + g_wait_ns;
     g_pending = ticket;
     pthread_mutex_unlock(&g_pace);
-    if (ticket) g_on_commit(t, (void*)ticket, on_commit);
+    if (ticket) on_commit_fn(t, (void*)ticket, on_commit);
     SetBufferWithRelease set = buffer_release_api();
     const int timed = (flags & kDisplayGlassTime) != 0;
     struct Timing timing = {0};
@@ -942,8 +947,10 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     }
     if (set) {
       struct FrameRelease* frame = malloc(sizeof *frame);
-      *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
-                                     .forward_fence = (flags & kDisplayReleaseFences) != 0};
+      if (frame) {
+        *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
+                                       .forward_fence = (flags & kDisplayReleaseFences) != 0};
+      }
       set(t, g_layer->control, buffer, fence, frame, on_buffer_release);
       // The first frame, or the first since the host hid the layer; and any the host asks the
       // time of.
@@ -962,15 +969,17 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     } else {
       ASurfaceTransaction_setBuffer(t, g_layer->control, buffer, fence);
       struct Shown* shown = calloc(1, sizeof *shown);
-      shown->generation = g_generation;
-      shown->timing = timing;
-      shown->replaced = g_on_screen;
-      shown->replaced_seq = g_on_screen_seq;
-      shown->seq = seq;
-      shown->timed = timed;
-      shown->layer = g_layer;
-      ++g_layer->holds;
-      ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+      if (shown) {
+        shown->generation = g_generation;
+        shown->timing = timing;
+        shown->replaced = g_on_screen;
+        shown->replaced_seq = g_on_screen_seq;
+        shown->seq = seq;
+        shown->timed = timed;
+        shown->layer = g_layer;
+        ++g_layer->holds;
+        ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+      } else if (timing.submitted && timing.acquire >= 0) close(timing.acquire);
     }
     g_on_screen = 1;
     g_hidden = 0;
@@ -1037,6 +1046,7 @@ static void serve(int fd) {
     size_t descriptors = 0;
     for (struct cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
       if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+      if (c->cmsg_len < CMSG_LEN(0)) continue;
       int count = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
       descriptors += count;
       for (int i = 0; i < count; ++i) {
@@ -1276,6 +1286,7 @@ static void* listen_main(void* arg) {
 // The surface the layer lies on (null: none), from the panel's view.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env, jclass cls, jobject surface,
                                                                    jobject parent) {
+  pthread_mutex_lock(&g_lock);
   if (g_vm == NULL) (*env)->GetJavaVM(env, &g_vm);
   if (g_display_link == NULL) g_display_link = (jclass)(*env)->NewGlobalRef(env, cls);
   if (g_on_frame_size == NULL) {
@@ -1286,7 +1297,6 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     g_on_layer_shown = (*env)->GetStaticMethodID(env, cls, "onLayerShown", "()V");
     if (g_on_layer_shown == NULL) (*env)->ExceptionClear(env);
   }
-  pthread_mutex_lock(&g_lock);
   // The parent the layer lies on: the view's own control (Android 14's bridge from
   // SurfaceView.getSurfaceControl()), else a host layer of ours on the window.
   ANativeWindow* new_window = NULL;
@@ -1341,10 +1351,12 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
       if (!set && g_on_screen && g_client >= 0) {
         // Removing the layer is the transaction that releases its last buffer.
         struct Shown* shown = malloc(sizeof *shown);
-        *shown = (struct Shown){.generation = g_generation, .replaced_seq = g_on_screen_seq, .replaced = 1,
-                                .layer = g_layer};
-        ++g_layer->holds;
-        ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+        if (shown) {
+          *shown = (struct Shown){.generation = g_generation, .replaced_seq = g_on_screen_seq, .replaced = 1,
+                                  .layer = g_layer};
+          ++g_layer->holds;
+          ASurfaceTransaction_setOnComplete(t, shown, on_complete);
+        }
       }
       ASurfaceTransaction_apply(t);
       ASurfaceTransaction_delete(t);
@@ -1372,18 +1384,24 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
       ASurfaceControl* control = ASurfaceControl_create(new_parent, "iDroid panel");
       if (control) {
         g_layer = calloc(1, sizeof *g_layer);
-        g_layer->control = control;
-        g_layer->holds = 1;
-        g_parent = new_parent;
-        g_window = new_window;
-        g_parent_owned = new_owned;
-        attach_cursor_image();
-        if (new_owned) {
-          ASurfaceTransaction* t = ASurfaceTransaction_create();
-          ASurfaceTransaction_setVisibility(t, g_parent, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
-          ASurfaceTransaction_setZOrder(t, g_parent, 1);
-          ASurfaceTransaction_apply(t);
-          ASurfaceTransaction_delete(t);
+        if (g_layer) {
+          g_layer->control = control;
+          g_layer->holds = 1;
+          g_parent = new_parent;
+          g_window = new_window;
+          g_parent_owned = new_owned;
+          attach_cursor_image();
+          if (new_owned) {
+            ASurfaceTransaction* t = ASurfaceTransaction_create();
+            ASurfaceTransaction_setVisibility(t, g_parent, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+            ASurfaceTransaction_setZOrder(t, g_parent, 1);
+            ASurfaceTransaction_apply(t);
+            ASurfaceTransaction_delete(t);
+          }
+        } else {
+          ASurfaceControl_release(control);
+          ASurfaceControl_release(new_parent);
+          if (new_window) ANativeWindow_release(new_window);
         }
       } else {
         ASurfaceControl_release(new_parent);
@@ -1400,13 +1418,13 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   send_showing();
   if (!g_started) {
     timeline_init();
-    g_on_commit = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setOnCommit");
-    g_started = 1;
+    atomic_store_explicit(&g_on_commit, (SetOnCommit)dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setOnCommit"),
+                          memory_order_release);
     pthread_t t;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_create(&t, &attr, listen_main, NULL);
+    if (pthread_create(&t, &attr, listen_main, NULL) == 0) g_started = 1;
     pthread_attr_destroy(&attr);
   }
   pthread_mutex_unlock(&g_lock);
@@ -1416,13 +1434,14 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPacing(JNIEnv* env, 
                                                                    jlong duration_ns, jboolean drag) {
   (void)env;
   (void)cls;
-  if (g_on_commit) pace(period_ns, duration_ns, drag);
+  if (atomic_load_explicit(&g_on_commit, memory_order_acquire)) pace(period_ns, duration_ns, drag);
 }
 
 // How many pictures a second the host sends at most.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* env, jclass cls, jfloat hz) {
   (void)env;
   (void)cls;
+  if (!(hz >= 0.0f && hz <= 10000.0f)) hz = 0.0f;
   pthread_mutex_lock(&g_lock);
   g_rate = hz;
   // Only recorded here: the listener applies a changed target before the next frame it
@@ -1461,8 +1480,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setAlpha(JNIEnv* env, jclass cls, jfloat alpha) {
   (void)env;
   (void)cls;
-  if (alpha < 0) alpha = 0;
-  if (alpha > 1) alpha = 1;
+  if (!(alpha >= 0.0f)) alpha = 0.0f;
+  if (alpha > 1.0f) alpha = 1.0f;
   pthread_mutex_lock(&g_lock);
   if (alpha != g_alpha) {
     g_alpha = alpha;
@@ -1533,7 +1552,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorImage(
     AHardwareBuffer_Desc info = {0};
     AHardwareBuffer_describe(buf, &info);
     void* mapped = NULL;
-    if (AHardwareBuffer_lock(buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &mapped) == 0 &&
+    if (info.stride >= (uint32_t)width &&
+        AHardwareBuffer_lock(buf, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &mapped) == 0 &&
         mapped) {
       const size_t row_bytes = (size_t)width * 4;
       const size_t dst_stride = (size_t)info.stride * 4;
@@ -1591,6 +1611,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setCursorPos(
 JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_listeningNative(JNIEnv* env, jclass cls,
                                                                             jstring path) {
   (void)cls;
+  if (!path) return JNI_FALSE;
   struct sockaddr_un addr = {.sun_family = AF_UNIX};
   const char* chars = (*env)->GetStringUTFChars(env, path, NULL);
   if (!chars) return JNI_FALSE;
@@ -1602,10 +1623,14 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_DisplayLink_listeningNative(JNI
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   if (fd < 0) return JNI_FALSE;
   jboolean answers = JNI_FALSE;
-  if (connect(fd, (struct sockaddr*)&addr, sizeof addr) == 0) {
+  int rc;
+  do rc = connect(fd, (struct sockaddr*)&addr, sizeof addr);
+  while (rc != 0 && errno == EINTR);
+  if (rc == 0) {
     struct ucred peer;
     socklen_t len = sizeof peer;
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.uid == getuid()) answers = JNI_TRUE;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && len == sizeof peer &&
+        peer.uid == getuid()) answers = JNI_TRUE;
   } else if (errno == EAGAIN) {
     answers = JNI_TRUE;
   }

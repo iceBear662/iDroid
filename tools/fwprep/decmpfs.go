@@ -126,6 +126,21 @@ func decmpfsBlock(kind uint32, data []byte, size int) ([]byte, error) {
 	return nil, fmt.Errorf("decmpfs compression type %d not supported", kind)
 }
 
+// readExactAt reads len(p) bytes from r at off, accepting io.EOF only when all bytes were read.
+func readExactAt(r io.ReaderAt, p []byte, off int64) error {
+	n, err := r.ReadAt(p, off)
+	if n != len(p) {
+		if err != nil {
+			return err
+		}
+		return io.ErrUnexpectedEOF
+	}
+	if err != nil && err != io.EOF {
+		return err
+	}
+	return nil
+}
+
 // decmpfsChunks is where a resource fork's chunks are: offset and length of each.
 func decmpfsChunks(kind uint32, rsrc io.ReaderAt, rsrcSize int64, size uint64) ([][2]int64, error) {
 	count := int64((size + decmpfsChunk - 1) / decmpfsChunk)
@@ -135,7 +150,7 @@ func decmpfsChunks(kind uint32, rsrc io.ReaderAt, rsrcSize int64, size uint64) (
 	chunks := make([][2]int64, count)
 	if kind == 4 {
 		var head [16]byte
-		if _, err := rsrc.ReadAt(head[:], 0); err != nil {
+		if err := readExactAt(rsrc, head[:], 0); err != nil {
 			return nil, err
 		}
 		dataAt := int64(binary.BigEndian.Uint32(head[0:]))
@@ -144,7 +159,7 @@ func decmpfsChunks(kind uint32, rsrc io.ReaderAt, rsrcSize int64, size uint64) (
 			return nil, errors.New("bad zlib resource fork")
 		}
 		table := make([]byte, 8+8*count)
-		if _, err := rsrc.ReadAt(table, dataAt); err != nil {
+		if err := readExactAt(rsrc, table, dataAt); err != nil {
 			return nil, err
 		}
 		if int64(binary.LittleEndian.Uint32(table[4:])) != count {
@@ -162,7 +177,7 @@ func decmpfsChunks(kind uint32, rsrc io.ReaderAt, rsrcSize int64, size uint64) (
 		return chunks, nil
 	}
 	table := make([]byte, 4*(count+1))
-	if _, err := rsrc.ReadAt(table, 0); err != nil && !(err == io.EOF && int64(len(table)) <= rsrcSize) {
+	if err := readExactAt(rsrc, table, 0); err != nil {
 		return nil, err
 	}
 	for i := range chunks {
@@ -205,7 +220,7 @@ func decmpfsWrite(w io.Writer, attr []byte, rsrc io.ReaderAt, rsrcSize int64) er
 	buf := make([]byte, 2*decmpfsChunk)
 	for i, c := range chunks {
 		in := buf[:c[1]]
-		if _, err := rsrc.ReadAt(in, c[0]); err != nil && !(err == io.EOF && c[0]+c[1] == rsrcSize) {
+		if err := readExactAt(rsrc, in, c[0]); err != nil {
 			return err
 		}
 		n := int(min(int64(decmpfsChunk), int64(size)-int64(i)*decmpfsChunk))

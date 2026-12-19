@@ -61,13 +61,13 @@ static void say(const char* fmt, ...) {
     va_end(a);
 }
 
-#define ONCE(...)                     \
-    do {                              \
-        static int said_;             \
-        if (!said_) {                 \
-            said_ = 1;                \
-            say(__VA_ARGS__);         \
-        }                             \
+#define ONCE(...)                                                               \
+    do {                                                                        \
+        static _Atomic int said_;                                               \
+        if (!atomic_load_explicit(&said_, memory_order_relaxed) &&              \
+            !atomic_exchange_explicit(&said_, 1, memory_order_relaxed)) {       \
+            say(__VA_ARGS__);                                                   \
+        }                                                                       \
     } while (0)
 
 typedef struct {
@@ -329,9 +329,13 @@ static Map instances = MAP_INIT, physicals = MAP_INIT, devices = MAP_INIT, comma
            pipes = MAP_INIT, images = MAP_INIT, views = MAP_INIT;
 
 static int enabled(void) {
-    static int on = -1;
-    if (on < 0) on = getenv("IDROID_VULKAN_ADAPT") != NULL;
-    return on;
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) {
+        v = getenv("IDROID_VULKAN_ADAPT") != NULL;
+        atomic_store_explicit(&on, v, memory_order_relaxed);
+    }
+    return v;
 }
 
 static int has_ext(const Physical* p, const char* name) {

@@ -120,6 +120,7 @@ void update_fast_time(bool allow) {
 }
 
 void quiescent_tick() {
+  if (!g_shared) return;
   const auto now = [] {
     uint64_t v;
     asm volatile("mrs %0, cntvct_el0" : "=r"(v));

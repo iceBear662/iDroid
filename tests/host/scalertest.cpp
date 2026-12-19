@@ -452,6 +452,95 @@ int main() {
     expect(dm == expected, "over: clear, additive and opaque pixels in a subrectangle");
   }
 
+  // Exact 10-bit YUV (x420) subrectangle copy preserves exact 16-bit words and border padding.
+  {
+    const iosurface::Props s = yuv(8, 8, kX420), d = yuv(8, 8, kX420);
+    std::vector<uint8_t> sm(s.alloc_size, 0x33), dm(d.alloc_size, 0xaa);
+    for (uint64_t r = 0; r < 8; ++r)
+      for (uint64_t x = 0; x < 8; ++x) {
+        const uint16_t v = uint16_t(((r * 16 + x + 100) & 0x3ff) << 6);
+        memcpy(sm.data() + s.planes[0].offset + r * s.planes[0].bytes_per_row + x * 2, &v, 2);
+      }
+    for (uint64_t r = 0; r < 4; ++r)
+      for (uint64_t x = 0; x < 4; ++x) {
+        const uint16_t uv[2] = {uint16_t((200 + r * 8 + x) << 6), uint16_t((600 + r * 8 + x) << 6)};
+        memcpy(sm.data() + s.planes[1].offset + r * s.planes[1].bytes_per_row + x * 4, uv, 4);
+      }
+    const std::vector<uint8_t> orig = dm;
+    scaler::copy(s, sm.data(), {2, 2, 4, 4}, d, dm.data(), {2, 2, 4, 4}, 0);
+    bool ok = true;
+    for (uint64_t r = 0; r < 8; ++r)
+      for (uint64_t x = 0; x < 8; ++x) {
+        const size_t off = d.planes[0].offset + r * d.planes[0].bytes_per_row + x * 2;
+        const bool inside = r >= 2 && r < 6 && x >= 2 && x < 6;
+        ok = ok && memcmp(dm.data() + off, (inside ? sm : orig).data() + off, 2) == 0;
+      }
+    for (uint64_t r = 0; r < 4; ++r)
+      for (uint64_t x = 0; x < 4; ++x) {
+        const size_t off = d.planes[1].offset + r * d.planes[1].bytes_per_row + x * 4;
+        const bool inside = r >= 1 && r < 3 && x >= 1 && x < 3;
+        ok = ok && memcmp(dm.data() + off, (inside ? sm : orig).data() + off, 4) == 0;
+      }
+    expect(ok, "x420 exact subrectangle copy preserves words and outer border");
+  }
+
+  // Same-surface overlapping copies: downward shift, upward shift, and multi-row mirror
+  // (>= 64 rows so the worker pool runs) must match copying from a separate buffer.
+  {
+    const iosurface::Props p = bgra(16, 80);
+    std::vector<uint8_t> base(p.alloc_size);
+    for (uint64_t r = 0; r < 80; ++r)
+      for (uint64_t x = 0; x < 16; ++x) {
+        uint8_t* q = base.data() + r * p.bytes_per_row + x * 4;
+        q[0] = uint8_t(x * 13 + r), q[1] = uint8_t(r * 3), q[2] = uint8_t(255 - x * 7), q[3] = 255;
+      }
+    {
+      std::vector<uint8_t> inplace = base, separate = base;
+      scaler::copy(p, inplace.data(), {0, 0, 16, 70}, p, inplace.data(), {0, 10, 16, 70}, 0);
+      scaler::copy(p, base.data(), {0, 0, 16, 70}, p, separate.data(), {0, 10, 16, 70}, 0);
+      expect(inplace == separate, "same-surface downward overlapping shift matches separate copy");
+    }
+    {
+      std::vector<uint8_t> inplace = base, separate = base;
+      scaler::copy(p, inplace.data(), {0, 10, 16, 70}, p, inplace.data(), {0, 0, 16, 70}, 0);
+      scaler::copy(p, base.data(), {0, 10, 16, 70}, p, separate.data(), {0, 0, 16, 70}, 0);
+      expect(inplace == separate, "same-surface upward overlapping shift matches separate copy");
+    }
+    {
+      std::vector<uint8_t> inplace = base, separate = base;
+      scaler::copy(p, inplace.data(), {0, 0, 16, 80}, p, inplace.data(), {0, 0, 16, 80},
+                   scaler::kMirrorX | scaler::kMirrorY);
+      scaler::copy(p, base.data(), {0, 0, 16, 80}, p, separate.data(), {0, 0, 16, 80},
+                   scaler::kMirrorX | scaler::kMirrorY);
+      expect(inplace == separate, "same-surface mirrored 80-row copy matches separate copy");
+    }
+  }
+
+  // Row-hoisted YUV->RGB conversion (both 1:1 unscaled and scaled) across an 8-bit 420v
+  // horizontal/vertical gradient matches boundary clamping and alpha = 255.
+  {
+    const iosurface::Props s = yuv(16, 12, k420v), d1 = bgra(16, 12), d2 = bgra(24, 18);
+    std::vector<uint8_t> sm(s.alloc_size), dm1(d1.alloc_size, 0), dm2(d2.alloc_size, 0);
+    for (uint64_t r = 0; r < 12; ++r)
+      for (uint64_t x = 0; x < 16; ++x)
+        sm[r * s.planes[0].bytes_per_row + x] = uint8_t(16 + (r * 16 + x));
+    for (uint64_t r = 0; r < 6; ++r)
+      for (uint64_t x = 0; x < 8; ++x) {
+        uint8_t* uv = sm.data() + s.planes[1].offset + r * s.planes[1].bytes_per_row + x * 2;
+        uv[0] = 128, uv[1] = 128;  // neutral grey
+      }
+    scaler::copy(s, sm.data(), {0, 0, 16, 12}, d1, dm1.data(), {0, 0, 16, 12}, 0);
+    scaler::copy(s, sm.data(), {0, 0, 16, 12}, d2, dm2.data(), {0, 0, 24, 18}, 0);
+    int tl[4], br[4], stl[4], sbr[4];
+    rgba_at(d1, dm1, 0, 0, tl);
+    rgba_at(d1, dm1, 15, 11, br);
+    rgba_at(d2, dm2, 0, 0, stl);
+    rgba_at(d2, dm2, 23, 17, sbr);
+    expect(near(tl, 0, 0, 0, 1) && tl[3] == 255 && br[0] > 200 && br[0] == br[1] && br[1] == br[2] && br[3] == 255 &&
+               near(stl, 0, 0, 0, 2) && stl[3] == 255 && sbr[0] > 200 && sbr[3] == 255,
+           "420v->BGRA unscaled and scaled gradients convert cleanly with opaque alpha");
+  }
+
   printf(failures ? "FAILED\n" : "done\n");
   return failures ? 1 : 0;
 }

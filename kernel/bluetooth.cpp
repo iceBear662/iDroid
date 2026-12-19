@@ -35,6 +35,26 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto never = Clock::time_point::max();
 
+bool fill_random(uint8_t* dst, size_t len) {
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = getrandom(dst + done, len - done, 0);
+    if (n > 0) {
+      done += static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    return false;
+  }
+  return true;
+}
+
+bool send_panel(int fd, const void* p, size_t n) {
+  ssize_t k;
+  do { k = send(fd, p, n, MSG_NOSIGNAL); } while (k < 0 && errno == EINTR);
+  return k == static_cast<ssize_t>(n);
+}
+
 struct Controller {
   uint8_t address[6] = {2, 0, 0, 0x7a, 0xd2, 2};  // fwprep registry, HCI byte order
   uint8_t name[248]{}, device_class[3]{}, eir[241]{};
@@ -210,7 +230,7 @@ struct Controller {
         break;
       case 0x2018:
         if (required(0)) {
-          if (getrandom(data, 8, 0) != 8) status = 3;
+          if (!fill_random(data, 8)) status = 3;
           event[2] += 8;
         }
         break;
@@ -292,10 +312,12 @@ int connect_panel(char notice = 0, const uint8_t* target = nullptr) {
     std::reverse_copy(target + 1, target + 7, request + 1);
     request[7] = target[0];
   }
-  ssize_t length = notice == 'C' ? 7 : target ? 8 : 1;
-  if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) ||
+  size_t length = notice == 'C' ? 7 : target ? 8 : 1;
+  int cr;
+  do { cr = connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr); } while (cr < 0 && errno == EINTR);
+  if (cr != 0 ||
       getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) || peer.uid != getuid() ||
-      (notice && send(fd, request, length, MSG_NOSIGNAL) != length)) {
+      (notice && !send_panel(fd, request, length))) {
     close(fd);
     return -1;
   }
@@ -437,7 +459,7 @@ struct ClassicPairing {
     // The sink reserves CID 0x40 for SDP. Media channels require an
     // Encryption Change in addition to the verified physical transport.
     if (!encrypted && (pdu[3] || (pdu[2] != 1 && pdu[2] != 0x40))) return finish(events);
-    return send(panel, pdu, total, MSG_NOSIGNAL) == total || finish(events);
+    return send_panel(panel, pdu, total) || finish(events);
   }
 
   bool receive(int events, int panel) {
@@ -457,7 +479,7 @@ struct ClassicPairing {
       stage = Audio;
       deadline = never;
     } else if (!finish(events, true)) return false;
-    return stage != Audio || !info[0] || send(panel, info, sizeof info, MSG_NOSIGNAL) == sizeof info
+    return stage != Audio || !info[0] || send_panel(panel, info, sizeof info)
            || finish(events);
   }
 
@@ -505,7 +527,7 @@ struct ClassicPairing {
       uint8_t key[26] = {4, 0x18, 23};
       memcpy(key + 3, address, 6);
       key[25] = 4;
-      bool success = previous == Verify && verified && getrandom(key + 9, 16, 0) == 16;
+      bool success = previous == Verify && verified && fill_random(key + 9, 16);
       uint8_t complete[] = {4, 0x36, 7, uint8_t(success ? 0 : 5), 0,0,0,0,0,0};
       memcpy(complete + 4, address, 6);
       if (!send_event(events, complete, sizeof complete)) return false;
@@ -674,9 +696,11 @@ struct ClassicPairing {
       // Guest consent or a saved guest key. Recheck the same Android bond.
       // Do not accept a reply already queued before this request.
       uint8_t extra;
-      if (recv(panel, &extra, 1, MSG_PEEK) >= 0 || errno != EAGAIN) return finish(events);
+      ssize_t peek;
+      do { peek = recv(panel, &extra, 1, MSG_PEEK); } while (peek < 0 && errno == EINTR);
+      if (peek >= 0 || errno != EAGAIN) return finish(events);
       stage = Verify;
-      if (send(panel, "?", 1, MSG_NOSIGNAL) == 1) return true;
+      if (send_panel(panel, "?", 1)) return true;
     }
     return finish(events);  // negative reply, existing guest key or lost panel
   }
@@ -783,7 +807,7 @@ struct Central {
     if ((p[2] != 0 && p[2] != 0x20) || p[3] < 5 || p[3] > 27 ||
         p[5] + 4 != p[3] || p[6]) return end(events, 0x13);
     if (p[7] != 4 || p[8]) return true;
-    return send(panel, p + 9, p[5], MSG_NOSIGNAL) == p[5] || end(events, 0x13);
+    return send_panel(panel, p + 9, p[5]) || end(events, 0x13);
   }
 };
 
@@ -820,7 +844,7 @@ void* serve(void* opaque) {
         state.inquiry = never;
         // The system prompt takes focus away from the panel, which stops
         // scans. Let the first Inquiry finish before inviting the prompt.
-        if (waiting && send(visibility, "D", 1, MSG_NOSIGNAL) != 1) end_offer();
+        if (waiting && !send_panel(visibility, "D", 1)) end_offer();
         waiting = false;
       } else timeout = std::chrono::ceil<std::chrono::milliseconds>(state.inquiry - now).count();
     }

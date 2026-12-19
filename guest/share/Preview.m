@@ -17,8 +17,17 @@ extern int archive_read_free(struct archive *);
 static NSData *readMember(struct archive *a, struct archive_entry *entry, NSUInteger limit) {
   int64_t length = archive_entry_size(entry);
   if (length <= 0 || length > (int64_t)limit) return nil;
-  NSMutableData *data = [NSMutableData dataWithLength:length];
-  return archive_read_data(a, data.mutableBytes, length) == length ? data : nil;
+  NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)length];
+  if (!data) return nil;
+  uint8_t *dst = (uint8_t *)data.mutableBytes;
+  size_t total = 0;
+  size_t want = (size_t)length;
+  while (total < want) {
+    ssize_t n = archive_read_data(a, dst + total, want - total);
+    if (n <= 0) return nil;
+    total += (size_t)n;
+  }
+  return data;
 }
 
 static NSString *string(id value) {
@@ -53,6 +62,7 @@ NSDictionary *packagePreview(NSString *path, BOOL *ambiguous) {
   // The icon may precede Info.plist. Both passes skip compressed file bodies.
   for (int pass = 0; pass < 2; pass++) {
     struct archive *a = archive_read_new();
+    if (!a) break;
     archive_read_support_format_zip_seekable(a);
     if (archive_read_open_filename(a, path.fileSystemRepresentation, 65536) != 0) {
       archive_read_free(a);

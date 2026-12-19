@@ -196,7 +196,7 @@ struct KevSocket {
 std::mutex g_kev_lock;
 std::vector<KevSocket> g_kev_sockets;
 bool g_kev_watching = false;
-uint32_t g_kev_id_counter = 1;
+std::atomic<uint32_t> g_kev_id_counter{1};
 
 uint32_t freq_to_channel(uint32_t freq) {
   if (freq == 2484) return 14;
@@ -336,7 +336,7 @@ void deliver_event_to_local_sockets(const SharedEvent& ev) {
   hdr.vendor_code = kKevVendorApple;
   hdr.kev_class = ev.kev_class;
   hdr.kev_subclass = ev.kev_subclass;
-  hdr.id = g_kev_id_counter++;
+  hdr.id = g_kev_id_counter.fetch_add(1, std::memory_order_relaxed);
   hdr.event_code = ev.event_code;
   memcpy(pkt, &hdr, sizeof hdr);
   if (ev.data_len) memcpy(pkt + sizeof hdr, ev.data, ev.data_len);
@@ -1182,7 +1182,7 @@ bool set_kev_filter(int fd, uint64_t arg, Sys* out) {
       hdr.vendor_code = kKevVendorApple;
       hdr.kev_class = kKevClassIeee80211;
       hdr.kev_subclass = kKevSubclass80211;
-      hdr.id = g_kev_id_counter++;
+      hdr.id = g_kev_id_counter.fetch_add(1, std::memory_order_relaxed);
       hdr.event_code = kEvtLinkChanged;
       memcpy(pkt, &hdr, sizeof hdr);
       memcpy(pkt + sizeof hdr, "en0", 4);

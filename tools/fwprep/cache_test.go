@@ -1006,3 +1006,38 @@ func TestRefreshSoftPacga(t *testing.T) {
 		t.Errorf("done again though stamped: %#08x", got)
 	}
 }
+
+func TestCacheBoundsGuardrails(t *testing.T) {
+	// 1. applySlideV5 rejects zero pageSize when count > 0.
+	buf := make([]byte, 0x2000)
+	binary.LittleEndian.PutUint32(buf[0x1000:], 5) // version
+	binary.LittleEndian.PutUint32(buf[0x1004:], 0) // pageSize = 0
+	binary.LittleEndian.PutUint32(buf[0x1008:], 1) // count = 1
+	binary.LittleEndian.PutUint16(buf[0x1018:], 0) // start = 0
+	m := mapping{addr: 0x180000000, size: 0x1000, foff: 0, sfoff: 0x1000, sfsize: 0x100}
+	if _, err := applySlideV5(buf, m); err == nil {
+		t.Fatal("applySlideV5 accepted zero pageSize")
+	}
+
+	// 2. applySlideV5 bounds page table to sfsize, not the rest of the file.
+	binary.LittleEndian.PutUint32(buf[0x1004:], 0x1000)
+	binary.LittleEndian.PutUint32(buf[0x1008:], 200) // 24 + 400 > sfsize (0x100)
+	if _, err := applySlideV5(buf, m); err == nil {
+		t.Fatal("applySlideV5 accepted page table exceeding sfsize")
+	}
+
+	// 3. applySlideV5 rejects rebase chain that steps outside [m.foff, m.foff+m.size].
+	binary.LittleEndian.PutUint32(buf[0x1008:], 1)
+	binary.LittleEndian.PutUint16(buf[0x1018:], 0x0FF8) // last 8 bytes of mapping
+	binary.LittleEndian.PutUint64(buf[0x0FF8:], uint64(1)<<52) // next=1 (+8 bytes -> outside mapping!)
+	if _, err := applySlideV5(buf, m); err == nil {
+		t.Fatal("applySlideV5 allowed rebase chain past mapping end")
+	}
+
+	// 4. rewriteCode safely skips a section whose addr+ssize wraps uint64.
+	img, im := pauthImage("/usr/lib/libobjc.A.dylib")
+	binary.LittleEndian.PutUint64(img[im.foff+32+72+40:], ^uint64(0)-15)
+	if n := rewriteCode(img, im, Options{}); n != 0 {
+		t.Fatalf("rewriteCode rewrote %d instructions on wrapping section size", n)
+	}
+}

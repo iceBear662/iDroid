@@ -2442,6 +2442,50 @@ int main() {
     }
   }
 
+  // WebKit Networking QUIC (UDP:443) connectx returns ENETUNREACH for both IPv4 and IPv6
+  // while leaving other UDP ports unaffected.
+  {
+    struct ConnectxEndpoints {
+      uint32_t srcif;
+      uint64_t src;
+      uint32_t src_len;
+      uint64_t dst;
+      uint32_t dst_len;
+    };
+    char saved_exe[sizeof idroid::g_exe_path];
+    memcpy(saved_exe, idroid::g_exe_path, sizeof saved_exe);
+    snprintf(idroid::g_exe_path, sizeof idroid::g_exe_path,
+             "/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.Networking");
+
+    trap::Sys s4 = call(B_socket, {2, SOCK_DGRAM, 0});
+    if (!s4.err) {
+      darwin_in(kAddr, htons(443), htonl(INADDR_LOOPBACK));
+      *P<ConnectxEndpoints>(kData) = {0, 0, 0, G(kAddr), 16};
+      check("WebKit connectx blocks IPv4 UDP:443 with ENETUNREACH",
+            call(B_connectx, {s4.v0, G(kData), 0, 0, 0, 0, 0, 0}).err == darwin::err(ENETUNREACH));
+      close(static_cast<int>(s4.v0));
+    }
+
+    trap::Sys s6 = call(B_socket, {30, SOCK_DGRAM, 0});
+    if (!s6.err) {
+      memset(gmem + kAddr, 0, 28);
+      gmem[kAddr] = 28;
+      gmem[kAddr + 1] = 30;  // Darwin AF_INET6
+      *P<uint16_t>(kAddr + 2) = htons(443);
+      inet_pton(AF_INET6, "::1", gmem + kAddr + 8);
+      *P<ConnectxEndpoints>(kData) = {0, 0, 0, G(kAddr), 28};
+      check("WebKit connectx blocks IPv6 UDP:443 with ENETUNREACH",
+            call(B_connectx, {s6.v0, G(kData), 0, 0, 0, 0, 0, 0}).err == darwin::err(ENETUNREACH));
+
+      *P<uint16_t>(kAddr + 2) = htons(444);
+      check("WebKit connectx allows IPv6 UDP non-443 loopback",
+            call(B_connectx, {s6.v0, G(kData), 0, 0, 0, 0, 0, 0}).err != darwin::err(ENETUNREACH));
+      close(static_cast<int>(s6.v0));
+    }
+
+    memcpy(idroid::g_exe_path, saved_exe, sizeof saved_exe);
+  }
+
   if (failures) {
     fprintf(stderr, "socktest: %d failed\n", failures);
     return 1;

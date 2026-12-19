@@ -154,6 +154,32 @@ static void test_paths_and_containers() {
         sb::normalize_guest_path("/../../etc/hosts", out, sizeof out) &&
             strcmp(out, "/private/etc/hosts") == 0);
   check("normalize rejects relative path", !sb::normalize_guest_path("relative/path", out, sizeof out));
+  char tiny[10];
+  check("normalize fails when /var -> /private/var exceeds cap",
+        !sb::normalize_guest_path("/var/foo", tiny, sizeof tiny));
+
+  check("prefilter catches /./ prefix on Keychains",
+        sb::is_potentially_protected_path("/./private/var/Keychains/keychain-2.db"));
+  check("prefilter catches interior // on Keychains",
+        sb::is_potentially_protected_path("/private//var/Keychains/keychain-2.db"));
+  check("prefilter catches interior /./ on app container",
+        sb::is_potentially_protected_path("/private/./var/mobile/Containers/Data/Application/UUID-B/secret"));
+  check("prefilter catches /./ prefix on macOS container",
+        sb::is_potentially_protected_path("/./Users/mobile/Library/Containers/com.apple.Notes/Data/notes.db"));
+  check("prefilter catches /./ prefix on /var/Keychains",
+        sb::is_potentially_protected_path("/./var/Keychains"));
+  check("prefilter catches interior // on /var/Keychains",
+        sb::is_potentially_protected_path("/var//Keychains"));
+  check("prefilter catches trailing /.",
+        sb::is_potentially_protected_path("/private/var/Keychains/."));
+  check("prefilter skips ordinary system path",
+        !sb::is_potentially_protected_path("/System/Library/Frameworks/Foundation.framework"));
+  check("prefilter skips ordinary dotfile outside protected roots",
+        !sb::is_potentially_protected_path("/System/Library/.DS_Store"));
+  check("prefilter skips ..hidden filename outside protected roots",
+        !sb::is_potentially_protected_path("/System/Library/..hidden"));
+  check("prefilter skips relative path",
+        !sb::is_potentially_protected_path("private/var/Keychains"));
 
   check("path_within exact", sb::path_within("/a/b", "/a/b"));
   check("path_within child", sb::path_within("/a/b/c", "/a/b"));

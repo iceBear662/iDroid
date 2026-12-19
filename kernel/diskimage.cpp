@@ -46,7 +46,17 @@ constexpr int kMaxListed = 16;  // hdiutil info's and detach's look at the volum
 
 bool make_token(char* out, size_t cap) {
   unsigned char raw[kTokenBytes];
-  if (cap < 2 * kTokenBytes + 1 || getrandom(raw, sizeof raw, 0) != static_cast<ssize_t>(sizeof raw)) return false;
+  if (cap < 2 * kTokenBytes + 1) return false;
+  size_t done = 0;
+  while (done < sizeof raw) {
+    ssize_t n = getrandom(raw + done, sizeof raw - done, 0);
+    if (n > 0) {
+      done += static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    return false;
+  }
   for (size_t i = 0; i < kTokenBytes; ++i) snprintf(out + 2 * i, 3, "%02x", raw[i]);
   return true;
 }
@@ -260,7 +270,9 @@ int unpack(const char* image, const char* dest, std::string* name, uint64_t* siz
   close(pfd[0]);
   if (!ended) {
     int st;
-    if (waitpid(pid, &st, 0) == pid) status = st;
+    pid_t w;
+    do { w = waitpid(pid, &st, 0); } while (w < 0 && errno == EINTR);
+    if (w == pid) status = st;
   }
   // Its records, a line each: "capacity TOTAL FREE", "volume NAME" (the rest of the line).
   bool named = false;
@@ -421,8 +433,10 @@ const char* g_fwprep = nullptr;
     chmod(volumes, 0755);
     d::set_guest_mode(volumes, -1, 0755);
   }
+  static std::atomic<unsigned> attaches;
   char staging[path::kMax];
-  snprintf(staging, sizeof staging, "%s/%s%d", volumes, kAttachPrefix, static_cast<int>(getpid()));
+  snprintf(staging, sizeof staging, "%s/%s%d-%u", volumes, kAttachPrefix, static_cast<int>(getpid()),
+           attaches.fetch_add(1, std::memory_order_relaxed));
   HiddenFolder hidden(staging);
   remove_tree(staging);
   std::string name, msg;

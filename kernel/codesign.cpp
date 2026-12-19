@@ -340,6 +340,7 @@ void codesign_after_fork(bool child) {
 // (<key>NAME</key> followed by the value): "" when the entitlement is absent or false, the
 // text of its first string when it is a string or a list of strings, "true" otherwise.
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap) {
+  if (!out || cap == 0) return false;
   out[0] = 0;
   // Asked of this process's own executable (its exec, its MIG calls): the file it runs.
   proc::ExecImage img;
@@ -350,8 +351,9 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
   if (!s) return false;
   const uint8_t* ents = sig_ents(g_state, *s);
   if (!ents || s->parsed.ents_len <= 8) return false;
-  char want[200];
+  char want[512];
   int n = snprintf(want, sizeof want, "<key>%s</key>", key);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof want) return false;
   const char* p = static_cast<const char*>(memmem(ents + 8, s->parsed.ents_len - 8, want, static_cast<size_t>(n)));
   if (!p) return false;
   const char* end = reinterpret_cast<const char*>(ents) + s->parsed.ents_len;

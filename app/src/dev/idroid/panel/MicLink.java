@@ -146,10 +146,13 @@ final class MicLink {
     }
 
     private static int read(FileDescriptor fd, byte[] demand) throws Exception {
-        try { return Os.read(fd, demand, 0, demand.length); }
-        catch (ErrnoException e) {
-            if (e.errno != OsConstants.EAGAIN) throw e;
-            return 0;
+        while (true) {
+            try { return Os.read(fd, demand, 0, demand.length); }
+            catch (ErrnoException e) {
+                if (e.errno == OsConstants.EINTR) continue;
+                if (e.errno != OsConstants.EAGAIN) throw e;
+                return 0;
+            }
         }
     }
 
@@ -199,7 +202,17 @@ final class MicLink {
             while (worker == Thread.currentThread()) {
                 if (last == 0) {
                     // 空闲时只等待请求或失焦。
-                    Os.poll(wait, -1);
+                    while (true) {
+                        try {
+                            wait[0].revents = 0;
+                            wait[1].revents = 0;
+                            Os.poll(wait, -1);
+                            break;
+                        } catch (ErrnoException e) {
+                            if (e.errno != OsConstants.EINTR) throw e;
+                            if (worker != Thread.currentThread()) return;
+                        }
+                    }
                     if (worker != Thread.currentThread() || wait[1].revents != 0) return;
                     if ((wait[0].revents & OsConstants.POLLIN) == 0) throw new IOException("Mic poll failed");
                 }
@@ -258,12 +271,18 @@ final class MicLink {
                 // 只把最后一次非阻塞写入与失焦串行化，录音设备的启停不能阻塞 UI。
                 synchronized (gate) {
                     if (worker != Thread.currentThread()) return;
-                    try {
-                        int prefix = fade == 0 ? lead : 0;
-                        Os.write(pcm, data, lead - prefix, prefix + n * 4);
-                        fade = Math.min(48, fade + n);
+                    while (true) {
+                        try {
+                            int prefix = fade == 0 ? lead : 0;
+                            Os.write(pcm, data, lead - prefix, prefix + n * 4);
+                            fade = Math.min(48, fade + n);
+                            break;
+                        } catch (ErrnoException e) {
+                            if (e.errno == OsConstants.EINTR) continue;
+                            if (e.errno != OsConstants.EAGAIN) throw e;
+                            break;
+                        }
                     }
-                    catch (ErrnoException e) { if (e.errno != OsConstants.EAGAIN) throw e; }
                 }
             }
         } finally {
