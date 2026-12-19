@@ -1388,6 +1388,8 @@ Sys do_fcntl(const uint64_t* a) {
       return r < 0 ? host(r) : Sys::ok(fcntl_flags_from_linux(r));
     }
     case 4: {
+      // The internal kqueue counter must never block while g_lock is held.
+      if (!(arg & d::O_NONBLOCK_) && kevent::is_kqueue(fd)) return Sys::fail(d::EINVAL_);
       shm::Hold hold(*g_status_lock);
       int cur = fcntl(fd, F_GETFL);
       if (cur < 0) return host(cur);
@@ -3281,6 +3283,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0x8004667eu: {  // FIONBIO
           int fd = static_cast<int>(a[0]), on = 0;
           memcpy(&on, gp<void>(a[2]), 4);
+          if (!on && kevent::is_kqueue(fd)) return Sys::fail(d::EINVAL_);
           shm::Hold hold(*g_status_lock);
           int fl = fcntl(fd, F_GETFL);
           if (fl < 0) return Sys::fail(d::err(errno));

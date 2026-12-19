@@ -247,6 +247,15 @@ int check_active_invariants(int kq, int expected_active, const char* where) {
     if (k.in_active != should_be_active) bad = true;
     if (!k.in_active && (k.active_prev != 0 || k.active_next != 0)) bad = true;
   }
+  if (q.fd >= 0 && q.used && !q.workq) {
+    pollfd fd{q.fd, POLLIN, 0};
+    int rc;
+    do rc = poll(&fd, 1, 0); while (rc < 0 && errno == EINTR);
+    if (rc != (active_len != 0) || (rc == 1 && !(fd.revents & POLLIN))) {
+      fprintf(stderr, "FAIL: %s poll rc=%d revents=%d active=%d\n", where, rc, fd.revents, active_len);
+      bad = true;
+    }
+  }
   if (active_len != expected_from_kq) bad = true;
   if (expected_active >= 0 && active_len != expected_active) bad = true;
   if (bad) {

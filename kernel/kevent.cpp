@@ -403,7 +403,15 @@ void active_list_add(int i) {
   if (!head) {
     k.active_prev = id;
     k.active_next = id;
-    g_kqs[k.kq].active_head = id;
+    Kq& q = g_kqs[k.kq];
+    q.active_head = id;
+    // poll/select observe this eventfd, not the futex used by kevent.
+    // Publish one token on the empty -> nonempty transition under g_lock.
+    if (q.fd >= 0) {
+      uint64_t one = 1;
+      ssize_t rc;
+      do rc = write(q.fd, &one, sizeof one); while (rc < 0 && errno == EINTR);
+    }
   } else {
     uint16_t tail = g_knotes[head - 1].active_prev;
     k.active_prev = tail;
@@ -420,7 +428,15 @@ void active_list_remove(int i) {
   uint16_t id = static_cast<uint16_t>(i + 1);
   uint16_t prev = k.active_prev, next = k.active_next;
   if (next == id) {
-    g_kqs[k.kq].active_head = 0;
+    Kq& q = g_kqs[k.kq];
+    q.active_head = 0;
+    // Clearing the last event must also clear readiness on every dup.
+    // EFD_NONBLOCK, without EFD_SEMAPHORE: one read drains the counter.
+    if (q.fd >= 0) {
+      uint64_t value;
+      ssize_t rc;
+      do rc = read(q.fd, &value, sizeof value); while (rc < 0 && errno == EINTR);
+    }
   } else {
     g_knotes[prev - 1].active_next = next;
     g_knotes[next - 1].active_prev = prev;
@@ -466,8 +482,6 @@ void signal_kq(int kq) {
   if (q.workq) return;  // activate() asks for the right kind of workqueue thread
   q.seq.fetch_add(1, std::memory_order_release);
   if (q.waiters.load(std::memory_order_relaxed) > 0) queue_wake(&q.seq, true);
-  uint64_t one = 1;
-  if (q.fd >= 0) { ssize_t r = write(q.fd, &one, 8); (void)r; }
 }
 
 uint32_t g_hook_gen = 0;
@@ -1649,8 +1663,11 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     if (k.used && !k.dying && k.enabled && k.active) {
       // Round-robin: requeue a still-active knote at the tail so level-triggered
       // or multi-message knotes do not starve other pending events.
-      active_list_remove(i);
-      active_list_add(i);
+      // A single level-triggered item stays readable throughout.
+      if (k.active_next != i + 1) {
+        active_list_remove(i);
+        active_list_add(i);
+      }
     } else {
       active_list_remove(i);
     }
