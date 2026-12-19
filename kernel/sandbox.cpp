@@ -91,6 +91,7 @@ bool current_self_container(char* out, size_t cap) {
 
 bool evaluate_guest_path_denied(const char* guest_path, bool need_write) {
   if (!g_shared || !g_shared->ready) return false;
+  if (shortcuts_cache_path(guest_path) && proc::shortcuts_cache_locked(0)) return true;
   const uint32_t euid = proc::cred().euid;
   if (euid == 0 || g_bypass_entitlement) return false;
   if (!is_potentially_protected_path(guest_path)) return false;
@@ -174,6 +175,8 @@ CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool 
     return evaluate_guest_path_denied(guest_path, need_write) ? CheckResult::kDeny
                                                               : CheckResult::kAllow;
   }
+  if (shortcuts_cache_path(guest_path) && proc::shortcuts_cache_locked(target_pid))
+    return CheckResult::kDeny;
   proc::Cred cred{};
   if (!proc::cred_of_pid(target_pid, &cred)) return CheckResult::kNoSuchProcess;
   if (cred.euid == 0) return CheckResult::kAllow;

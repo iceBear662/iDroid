@@ -304,6 +304,26 @@ inline bool path_within(const char* path, const char* prefix) {
   return len >= plen && memcmp(path, prefix, plen) == 0 && (len == plen || path[plen] == '/');
 }
 
+inline bool lock_shortcuts_cache(bool locked, bool mac, const char* comm) {
+  return locked || (mac && comm && !strcmp(comm, "siriactionsd"));
+}
+
+// WorkflowKit must read the compiled profile before entering its sandbox.
+// Afterwards the cache directory and its descendants are private to the loader.
+inline bool shortcuts_cache_path(const char* path) {
+  if (!path || !strstr(path, ".ShortcutsSandboxCache")) return false;
+  char norm[kMaxSubjectLen];
+  if (!normalize_guest_path(path, norm, sizeof norm)) return true;
+  if (!path_within(norm, "/private/var/folders")) return false;
+  const char* cache = strstr(norm, "/C/");
+  if (!cache) return false;
+  const char* component = cache + 3;
+  size_t n = strcspn(component, "/");
+  constexpr char suffix[] = ".ShortcutsSandboxCache";
+  constexpr size_t len = sizeof suffix - 1;
+  return n > len && !memcmp(component + n - len, suffix, len);
+}
+
 // Extracts the canonical app Data container root if `guest_path` lies within one:
 // - iOS:   /private/var/mobile/Containers/Data/Application/<ID>
 //          /private/var/containers/Data/Application/<ID>

@@ -1400,6 +1400,9 @@ Sys do_fcntl(const uint64_t* a) {
       }
       return host(fcntl(fd, F_SETFL, next));
     }
+    case 42:  // Darwin F_PREALLOCATE. Let callers fall back to ftruncate.
+      if (fcntl(fd, F_GETFD) < 0) return host(-1);
+      return Sys::fail(d::ENOTSUP_);
     case 50:    // F_GETPATH
     case 102: { // F_GETPATH_NOFIRMLINK
       char guest[path::kMax];
@@ -3654,7 +3657,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (policy && strcmp(policy, "Sandbox") == 0 && (call == 0 || call == 1 || call == 0x1e)) {
         // sandbox_apply_bytecode, sandbox_init_with_parameters, sandbox_init_from_pid: the
         // process enters a sandbox.
-        proc::set_sandboxed();
+        proc::enter_explicit_sandbox();
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0 && call == 2) {

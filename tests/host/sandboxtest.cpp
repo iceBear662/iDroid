@@ -345,6 +345,21 @@ static void test_container_manager_auth() {
 }
 
 int main() {
+  check("explicit Mac entry locks profile cache",
+        sb::lock_shortcuts_cache(false, true, "siriactionsd"));
+  check("unrelated agent keeps cache access", !sb::lock_shortcuts_cache(false, true, "other"));
+  check("iOS unaffected", !sb::lock_shortcuts_cache(false, false, "siriactionsd"));
+  check("inherited restriction retained", sb::lock_shortcuts_cache(true, true, "child"));
+  check("profile cache root", sb::shortcuts_cache_path(
+      "/var/folders/ab/user/C/com.apple.siriactionsd.ShortcutsSandboxCache"));
+  check("profile cache child", sb::shortcuts_cache_path(
+      "/private/var/folders/ab/user/C/./com.apple.siriactionsd.ShortcutsSandboxCache/item"));
+  check("unrelated cache", !sb::shortcuts_cache_path(
+      "/var/folders/ab/user/C/com.apple.siriactionsd.ShortcutsSandboxCache.old"));
+  check("outside user cache", !sb::shortcuts_cache_path(
+      "/tmp/C/com.apple.siriactionsd.ShortcutsSandboxCache"));
+  check("sibling after normalization", !sb::shortcuts_cache_path(
+      "/var/folders/ab/user/C/com.apple.siriactionsd.ShortcutsSandboxCache/../sibling"));
   test_hmac_rfc4231();
   test_tokens();
   test_paths_and_containers();

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <vector>
 
+#include "commpage.h"
 #include "identity.h"
 #include "log.h"
 #include "maps_reader.h"
@@ -207,6 +208,7 @@ void processor_load(uint32_t* ticks, int count) {
     while (fgets(line, sizeof line, stat)) {
       int cpu;
       unsigned long long user, nice, system, idle, wait, irq, soft;
+      if (line[3] < '0' || line[3] > '9') continue;  // skip the aggregate cpu row
       if (sscanf(line, "cpu%d %llu %llu %llu %llu %llu %llu %llu", &cpu, &user, &nice,
                  &system, &idle, &wait, &irq, &soft) != 8 || cpu < 0 || cpu >= count) continue;
       auto* row = ticks + cpu * 4;
@@ -384,12 +386,76 @@ uint32_t vm_stats(int32_t* out, uint32_t cap) {
     }
     fclose(f);
   }
+  // Linux pgpgin/out use KiB, pswpin/out use host pages, pgfault counts events.
+  // Convert byte traffic to guest pages. Leave unavailable counters unset.
+  if (FILE* stats = fopen("/proc/vmstat", "re")) {
+    char line[128], key[32];
+    unsigned long long value;
+    while (fgets(line, sizeof line, stats)) {
+      if (sscanf(line, "%31s %llu", key, &value) != 2) continue;
+      auto put = [&](int index, uint64_t x) { memcpy(v + index, &x, 8); };
+      if (!strcmp(key, "pgfault")) put(12, value);
+      else if (!strcmp(key, "pgpgin")) put(8, value / 16);
+      else if (!strcmp(key, "pgpgout")) put(10, value / 16);
+      else if (!strcmp(key, "pswpin")) put(28, value * host_page_size() / 16384);
+      else if (!strcmp(key, "pswpout")) put(30, value * host_page_size() / 16384);
+    }
+    fclose(stats);
+  }
+  if (!(v[0] | v[1] | v[2] | v[3])) {
+    struct sysinfo si{};
+    if (sysinfo(&si) != 0) return 0;
+    v[0] = static_cast<uint64_t>(si.freeram) * si.mem_unit / 16384;
+  }
   uint32_t n = cap < 40 ? cap : 40;
   memcpy(out, v, n * 4);
   return n;
 }
 
-// host_info / host_statistics flavors, as integer_t arrays.
+// mach/host_info.h: statistics and host_info use overlapping flavor numbers.
+// mach/vm_statistics.h: the legacy API packs counters into single words.
+uint32_t statistics(int flavor, int32_t* out, uint32_t cap, bool wide) {
+  if (wide && flavor == 4) return cap >= 24 ? vm_stats(out, cap) : 0;
+  if (flavor == 2 && cap >= 12) {
+    int32_t full[38] = {};
+    if (!vm_stats(full, 38)) return 0;
+    int32_t old[15] = {};
+    memcpy(old, full, 16);
+    for (int i = 0; i < 8; ++i) old[4+i] = full[4+2*i];
+    old[12] = full[22];
+    old[13] = full[20];
+    old[14] = full[23];
+    const auto n = std::min(cap, 15u);
+    memcpy(out, old, n * 4);
+    return n;
+  }
+  if (flavor == 3 && cap >= 4) {
+    const int count = ncpu();
+    if (count <= 0) return 0;
+    std::vector<uint32_t> rows(count * 4);
+    processor_load(rows.data(), count);
+    uint32_t sum[4] = {};
+    bool seen = false;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      sum[i % 4] += rows[i];
+      seen |= rows[i] != 0;
+    }
+    if (!seen) return 0;
+    memcpy(out, sum, sizeof sum);
+    return 4;
+  }
+  if (flavor == 1 && cap >= 6) {
+    struct sysinfo si{};
+    if (sysinfo(&si) != 0) return 0;
+    for (int i = 0; i < 3; ++i) {
+      out[i] = static_cast<uint64_t>(si.loads[i]) * 1000 / 65536;
+      out[i+3] = 0;  // Linux has no Mach factor counter.
+    }
+    return 6;
+  }
+  return 0;
+}
+
 uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
   switch (flavor) {
     case 1: {  // HOST_BASIC_INFO
@@ -474,7 +540,25 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
       return cap < 4 ? 0 : 4;
     case 3: {  // TASK_THREAD_TIMES_INFO (osfmk/mach/task_info.h: 4 integer_t = 16 bytes)
       rusage ru{};
-      if (pid <= 0 || pid == proc::self_pid()) getrusage(RUSAGE_SELF, &ru);
+      if (pid <= 0 || pid == proc::self_pid()) {
+        getrusage(RUSAGE_SELF, &ru);
+      } else {
+        int hp = proc::host_pid_of(pid);
+        if (hp <= 0) return 0;
+        uint8_t counters[96] = {};
+        trap::task_counters(hp, counters, false);
+        auto decode = [&](int off, timeval& tv) {
+          uint64_t ticks;
+          memcpy(&ticks, counters + off, 8);
+          uint64_t rate = commpage::frequency();
+          if (rate) {
+            tv.tv_sec = ticks / rate;
+            tv.tv_usec = (ticks % rate) * 1000000 / rate;
+          }
+        };
+        decode(16, ru.ru_utime);
+        decode(24, ru.ru_stime);
+      }
       int32_t v[4] = {static_cast<int32_t>(ru.ru_utime.tv_sec), static_cast<int32_t>(ru.ru_utime.tv_usec),
                       static_cast<int32_t>(ru.ru_stime.tv_sec), static_cast<int32_t>(ru.ru_stime.tv_usec)};
       uint32_t n = cap < 4 ? cap : 4;
@@ -486,6 +570,7 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
     case 18: { // TASK_BASIC_INFO_64_2 (arm64 TASK_BASIC_INFO / TASK_BASIC_INFO_64, 10 integer_t = 40 bytes, pack(4))
       int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
       uint64_t vsize = 0, rss = 0, rss_peak = 0;
+      if (pid > 0 && pid != proc::self_pid() && hpid <= 0) return 0;
       read_task_mem(hpid, &vsize, &rss, &rss_peak);
       rusage ru{};
       if (hpid <= 0) getrusage(RUSAGE_SELF, &ru);
@@ -559,6 +644,7 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
     case 20: {  // MACH_TASK_BASIC_INFO (12 integer_t = 48 bytes)
       int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
       uint64_t vsize = 0, rss = 0, rss_peak = 0;
+      if (pid > 0 && pid != proc::self_pid() && hpid <= 0) return 0;
       read_task_mem(hpid, &vsize, &rss, &rss_peak);
       rusage ru{};
       if (hpid <= 0) getrusage(RUSAGE_SELF, &ru);
@@ -579,6 +665,7 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
     case 22: case 23: {  // TASK_VM_INFO[_PURGEABLE] (osfmk/mach/task_info.h, 93 words / 372 bytes, pack(4))
       int32_t hpid = (pid > 0 && pid != proc::self_pid()) ? proc::host_pid_of(pid) : 0;
       uint64_t vsize = 0, rss = 0, rss_peak = 0;
+      if (pid > 0 && pid != proc::self_pid() && hpid <= 0) return 0;
       read_task_mem(hpid, &vsize, &rss, &rss_peak);
       uint64_t remaining = limit_bytes_remaining_for_rss(rss);
       uint8_t raw[372] = {};
@@ -758,8 +845,12 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       int32_t flavor = arg<int32_t>(rq, 0);
       uint32_t cnt = arg<uint32_t>(rq, 4);
       if (cnt > 128) cnt = 128;
-      uint32_t got = rq.id == gen::MIG_host_statistics64_from_user && flavor == 4
-                         ? vm_stats(buf, cnt) : host_info(flavor, buf, cnt);
+      uint32_t got = rq.id == gen::MIG_host_info ? host_info(flavor, buf, cnt)
+          : statistics(flavor, buf, cnt, rq.id == gen::MIG_host_statistics64_from_user);
+      if (!got && rq.id != gen::MIG_host_info) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
       // reply: NDR, RetCode, count, data
       uint8_t payload[4 + 128 * 4];
       memcpy(payload, &got, 4);
