@@ -25,7 +25,7 @@ namespace {
 
 // Arena: a header, then memory handed out in size classes (powers of two from 32 bytes to
 // 1 MiB, each with a free list) and, above that, whole runs of pages from a bump pointer
-// (large blocks are kept on their own free list by exact page count).
+// (large free runs are address ordered, split on reuse and merged on return).
 constexpr uint64_t kArenaSize = 8ull << 30;  // virtual; pages are allocated on touch
 constexpr int kClasses = 16;                 // 32 << 0 .. 32 << 15 (1 MiB)
 // Low bit of Block::size on a queued large block marks that MADV_REMOVE already
@@ -427,15 +427,40 @@ void* alloc_impl(size_t n, bool zero_fill) {
     Hold h(g_hdr->lock);
     const uint64_t mask = g_page - 1;
     uint64_t size = (n + sizeof(Block) + mask) & ~mask;
-    Block** prev = &g_hdr->free_large;
-    for (b = g_hdr->free_large; b; prev = &b->next, b = b->next) {
-      if ((b->size & ~kPunchedBit) == size) {
-        *prev = b->next;
-        punched = (b->size & kPunchedBit) != 0;
-        break;
+    Block** best = nullptr;
+    Block** tail = nullptr;
+    uint64_t best_size = UINT64_MAX;
+    for (Block** link = &g_hdr->free_large; *link; link = &(*link)->next) {
+      Block* run = *link;
+      const uint64_t bytes = run->size & ~kPunchedBit;
+      if (bytes >= size && bytes < best_size) {
+        best = link;
+        best_size = bytes;
+        if (bytes == size) break;
       }
+      if (!run->next && reinterpret_cast<uint8_t*>(run) + bytes == g_base + g_hdr->bump)
+        tail = link;
     }
-    if (!b) {
+    if (best) {
+      b = *best;
+      punched = (b->size & kPunchedBit) != 0;
+      if (best_size == size) {
+        *best = b->next;
+      } else {
+        // Even a one-page remainder can coalesce on return. Never pass
+        // fragments to a size class, which would prevent that merge.
+        auto* rest = reinterpret_cast<Block*>(reinterpret_cast<uint8_t*>(b) + size);
+        rest->size = (best_size - size) | (b->size & kPunchedBit);
+        rest->next = b->next;
+        *best = rest;
+      }
+    } else if (tail && size - ((*tail)->size & ~kPunchedBit) <= kArenaSize - g_hdr->bump) {
+      // Grow the last free run in place. The extension has never been used.
+      b = *tail;
+      *tail = nullptr;
+      punched = (b->size & kPunchedBit) != 0;
+      g_hdr->bump += size - (b->size & ~kPunchedBit);
+    } else {
       fresh = true;
       g_hdr->bump = (g_hdr->bump + mask) & ~mask;
       if (g_hdr->bump + size > kArenaSize) fatal("shared arena exhausted");
@@ -452,6 +477,10 @@ void* alloc_impl(size_t n, bool zero_fill) {
     if (punched) {
       const size_t head = g_page - sizeof(Block);
       memset(r, 0, n < head ? n : head);
+    } else if (c < 0) {
+      // Coalescing leaves old headers inside the allocation. Clear them
+      // outside the lock while keeping whole zero pages sparse.
+      zero(r, n);
     } else {
       memset(r, 0, n);
     }
@@ -494,8 +523,24 @@ void free(void* p) {
   } else {
     Hold h(g_hdr->lock);
     if (punched) b->size |= kPunchedBit;
-    b->next = g_hdr->free_large;
-    g_hdr->free_large = b;
+    Block** link = &g_hdr->free_large;
+    Block* left = nullptr;
+    while (*link && reinterpret_cast<uintptr_t>(*link) < reinterpret_cast<uintptr_t>(b)) {
+      left = *link;
+      link = &left->next;
+    }
+    b->next = *link;
+    *link = b;
+    // A merged run must lose the punched bit: the right header and its
+    // first page are now payload, even if both source runs were punched.
+    auto join = [](Block* a, Block* right) {
+      const uint64_t bytes = a->size & ~kPunchedBit;
+      if (reinterpret_cast<uint8_t*>(a) + bytes != reinterpret_cast<uint8_t*>(right)) return;
+      a->size = bytes + (right->size & ~kPunchedBit);
+      a->next = right->next;
+    };
+    if (b->next) join(b, b->next);
+    if (left) join(left, b);
   }
 }
 

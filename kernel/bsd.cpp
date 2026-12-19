@@ -2007,7 +2007,10 @@ Sys psynch_cvwait(const uint64_t* a) {
   struct timespec ts{static_cast<time_t>(sec), nsec}, *tp = (sec || nsec) ? &ts : nullptr;
   // A mutex passed in had waiters when libpthread released it: the kernel hands it on
   // (XNU's mutexdrop) before the waiter sleeps.
-  if (a[3]) psynch_mutexdrop(a[3]);
+  if (a[3]) {
+    Sys drop = psynch_mutexdrop(a[3]);
+    if (drop.err) return drop;
+  }
   threads::BlockingGuard bg;
   long r = syscall(SYS_futex, u, FUTEX_WAIT, seen, tp, nullptr, 0);
   if (r != 0 && errno == ETIMEDOUT) return Sys::fail(d::ETIMEDOUT_);
@@ -2056,24 +2059,46 @@ Sys psynch_cvsignal(const uint64_t* a) {
 // waiter takes one and returns, and libpthread then takes the lock or, if another
 // thread got it first (firstfit), waits again.
 struct MutexGrant {
-  std::atomic<uint64_t> addr{0};
+  uint64_t addr;
+  uint32_t waiters;
   std::atomic<uint32_t> grants{0};
+  MutexGrant* next;
 };
 constexpr int kMutexSlots = 4096;
 MutexGrant g_mutex_grants[kMutexSlots];
+MutexGrant* g_mutex_heads[kMutexSlots];
+MutexGrant* g_mutex_free;
+int g_mutex_used;
+Lock g_mutex_lock;
 
-MutexGrant* mutex_slot(uint64_t m) {
-  uint32_t h = static_cast<uint32_t>((m >> 3) * 2654435761u) % kMutexSlots;
-  for (int i = 0; i < kMutexSlots; ++i) {
-    MutexGrant& g = g_mutex_grants[(h + i) % kMutexSlots];
-    uint64_t cur = g.addr.load();
-    if (cur == m) return &g;
-    if (cur == 0) {
-      uint64_t zero = 0;
-      if (g.addr.compare_exchange_strong(zero, m) || zero == m) return &g;
-    }
-  }
-  return nullptr;
+MutexGrant*& mutex_head(uint64_t m) {
+  return g_mutex_heads[((m >> 3) * 2654435761u) % kMutexSlots];
+}
+
+// All links and counts are protected by g_mutex_lock. A registered
+// waiter pins its futex address even while BlockingGuard runs callbacks.
+MutexGrant* mutex_slot_locked(uint64_t m) {
+  auto& head = mutex_head(m);
+  for (auto* g = head; g; g = g->next)
+    if (g->addr == m) return g;
+  auto* g = g_mutex_free;
+  if (g) g_mutex_free = g->next;
+  else if (g_mutex_used < kMutexSlots) g = &g_mutex_grants[g_mutex_used++];
+  else return nullptr;
+  g->addr = m;
+  g->waiters = 0;
+  g->grants.store(0, std::memory_order_relaxed);
+  g->next = head;
+  head = g;
+  return g;
+}
+
+void recycle_mutex_locked(MutexGrant* g) {
+  auto** link = &mutex_head(g->addr);
+  while (*link != g) link = &(*link)->next;
+  *link = g->next;
+  g->next = g_mutex_free;
+  g_mutex_free = g;
 }
 
 // psynch read-write locks. libpthread keeps the lock's L/S/U sequence words and comes here
@@ -2531,10 +2556,10 @@ void reset_sync_after_fork() {
   vm::reset_reclaim_lock_after_fork();
   for (auto& w : g_ulock_waiters) w = nullptr;
   new (&g_ulock_waiters_lock) Lock();
-  for (auto& g : g_mutex_grants) {
-    g.addr.store(0);
-    g.grants.store(0);
-  }
+  new (&g_mutex_lock) Lock();
+  for (auto& head : g_mutex_heads) head = nullptr;
+  g_mutex_free = nullptr;
+  g_mutex_used = 0;
   for (auto& q : g_rw_queues) q = RwQueue{};
   new (&g_rw_lock) Lock();
 }
@@ -2558,13 +2583,21 @@ int replace_guest_slot(int from, int to, int flags) {
 namespace {
 
 Sys psynch_mutexwait(uint64_t m) {
-  MutexGrant* g = mutex_slot(m);
-  if (!g) return Sys::fail(d::ENOMEM_);
-  while (true) {
-    uint32_t v = g->grants.load();
-    if (v > 0) {
-      if (g->grants.compare_exchange_weak(v, v - 1)) return Sys::ok(0);
-      continue;
+  MutexGrant* g = nullptr;
+  for (;;) {
+    {
+      Hold guard(g_mutex_lock);
+      if (!g) {
+        g = mutex_slot_locked(m);
+        if (!g) return Sys::fail(d::ENOMEM_);
+        ++g->waiters;
+      }
+      const uint32_t v = g->grants.load(std::memory_order_relaxed);
+      if (v) {
+        g->grants.store(v - 1, std::memory_order_relaxed);
+        if (!--g->waiters && v == 1) recycle_mutex_locked(g);
+        return Sys::ok(0);
+      }
     }
     threads::BlockingGuard bg;
     syscall(SYS_futex, &g->grants, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
@@ -2572,10 +2605,13 @@ Sys psynch_mutexwait(uint64_t m) {
 }
 
 Sys psynch_mutexdrop(uint64_t m) {
-  MutexGrant* g = mutex_slot(m);
+  Hold guard(g_mutex_lock);
+  MutexGrant* g = mutex_slot_locked(m);
   if (!g) return Sys::fail(d::ENOMEM_);
-  g->grants.fetch_add(1);
-  syscall(SYS_futex, &g->grants, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+  const uint32_t v = g->grants.load(std::memory_order_relaxed);
+  if (v == UINT32_MAX) return Sys::fail(d::EAGAIN_);
+  g->grants.store(v + 1, std::memory_order_relaxed);
+  if (g->waiters) syscall(SYS_futex, &g->grants, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
   return Sys::ok(0);
 }
 

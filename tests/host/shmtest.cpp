@@ -146,6 +146,29 @@ int main() {
   check(all_zero(b4, kBig), "large alloc after alloc_raw+free is zero across full 2 MiB");
   shm::free(b4);
 
+  // Vary sizes without consuming new arena space. Exercise a two-sided
+  // merge with dirty first pages and a later one-page split remainder.
+  auto* whole = static_cast<uint8_t*>(shm::alloc(4 * kBig));
+  check(whole == b1, "extend the final free run");
+  shm::free(whole);
+  auto* left = static_cast<uint8_t*>(shm::alloc_raw(kBig));
+  auto* middle = static_cast<uint8_t*>(shm::alloc_raw(kBig));
+  auto* right = static_cast<uint8_t*>(shm::alloc_raw(kBig));
+  check(left == whole && middle == left + kBig + page && right == middle + kBig + page,
+        "split a large run into adjacent allocations");
+  memset(left, 0x15, page);
+  memset(middle, 0x26, page);
+  memset(right, 0x37, page);
+  shm::free(left);
+  shm::free(right);
+  shm::free(middle);
+  auto* joined = static_cast<uint8_t*>(shm::alloc(4 * kBig - page));
+  check(joined == whole && all_zero(joined, 4 * kBig - page), "merged headers and payload are zero");
+  shm::free(joined);
+  auto* again = static_cast<uint8_t*>(shm::alloc(4 * kBig));
+  check(again == whole && all_zero(again, 4 * kBig), "one-page remainder rejoins the run");
+  shm::free(again);
+
   // A page-aligned start and a partial last page must keep the following bytes.
   auto* bytes = static_cast<uint8_t*>(shm::alloc(4 * page));
   exclude_collapse(bytes, 4 * page);

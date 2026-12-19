@@ -1270,6 +1270,23 @@ std::atomic<int> g_stress_done{0};
   for (;;) asm volatile("wfe");
 }
 
+// Leave two preposts outstanding in a colliding bucket while cycling
+// more distinct addresses than the entire grant pool can hold at once.
+bool test_mutex_grant_reuse() {
+  using namespace idroid;
+  trap::Ctx ctx{};
+  uint64_t args[8] = {vm::kGuestLo};
+  auto drop = [&] { return !trap::bsd(ctx, gen::B_psynch_mutexdrop, args).err; };
+  auto wait = [&] { return !trap::bsd(ctx, gen::B_psynch_mutexwait, args).err; };
+  if (!drop() || !drop()) return false;
+  for (uint64_t i = 1; i <= 8192; ++i) {
+    args[0] = vm::kGuestLo + i * 32768;
+    if (!drop() || !wait()) return false;
+  }
+  args[0] = vm::kGuestLo;
+  return wait() && wait();
+}
+
 // Force the high-half change and wake after enrollment but before the
 // host futex call. Run in a fork so these BlockingGuard hooks are isolated.
 bool test_wide_ulock_handoff() {
@@ -1451,6 +1468,7 @@ int main() {
   if (!run_in_fork(test_blocking_connectx_admission)) return 1;
   if (!run_in_fork(test_nonblocking_socket_preserves_cap)) return 1;
   if (!run_in_fork(test_exec_rendezvous)) return 1;
+  if (!run_in_fork(test_mutex_grant_reuse)) return 1;
   if (!run_in_fork(test_wide_ulock_handoff)) return 1;
   if (!run_in_fork(test_failed_worker_create_cleanup)) return 1;
   if (!run_in_fork(test_constrained_wake_burst_stress)) return 1;
