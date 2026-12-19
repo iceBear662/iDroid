@@ -49,6 +49,8 @@ namespace memobj {
 bool prepare_write(uint64_t, uint64_t) { return false; }
 void forget_region(uint64_t, uint64_t) {}
 void on_unmap(uint64_t, uint64_t) {}
+uint64_t remote_release_token(uint64_t, uint64_t) { return 0; }
+void remote_released(uint64_t, uint64_t, uint64_t) {}
 void on_protect(uint64_t, uint64_t, int) {}
 void reset_local() {}
 bool region(uint64_t, Region*) { return false; }

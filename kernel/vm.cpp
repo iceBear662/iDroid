@@ -382,12 +382,14 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align, bool heap) {
 
 void release(uint64_t addr, uint64_t len) {
   len = round_up(len);
+  const auto token = memobj::remote_release_token(addr, len);
   memobj::on_unmap(addr, len);
   note_ro_cache_write(addr, len);
   ILOG(kVm, "release %#llx+%#llx", (unsigned long long)addr, (unsigned long long)len);
-  mmap(reinterpret_cast<void*>(addr), len, PROT_NONE,
-       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+  if (mmap(reinterpret_cast<void*>(addr), len, PROT_NONE,
+       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) return;
   mark(addr, len, false);
+  if (token) memobj::remote_released(addr, len, token);
   memobj::bump_maps_gen(addr, addr + len);
 }
 

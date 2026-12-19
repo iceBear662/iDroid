@@ -79,6 +79,13 @@ struct RemoteMap {
   bool immutable;
 };
 
+// A pending slot disappears on first fault, but its address remains owned
+// until deallocation or task teardown. Allocate 28 KiB only for active targets.
+struct RemoteWindow {
+  uint64_t cursor;
+  uint64_t bits[(kRemoteHi - kRemoteLo) / vm::kPage / 64];
+};
+
 struct Table {
   shm::Lock lock;
   std::atomic<int32_t> used;                   // entries in use
@@ -90,7 +97,12 @@ struct Table {
   std::atomic<int64_t> dead_bytes_collect_at;  // collect when `dead_bytes` reaches this
   int64_t collect_started_ns;
   uint64_t collect_token;
-  uint64_t remote_cursor;
+  // Order: table lock -> window lock. Task teardown holds IPC, so never
+  // acquire IPC or the table lock while holding the window lock.
+  shm::Lock window_lock;
+  RemoteWindow* windows[ipc::kMaxTasks];
+  std::atomic<uint64_t> epoch[ipc::kMaxTasks];
+  std::atomic<uint64_t> published[ipc::kMaxTasks];
   int32_t remote_hint;
   Entry entries[kEntries];
   RemoteMap remote[kRemoteMaps];
@@ -599,7 +611,12 @@ void reclaim_dead_remote() {
     RemoteMap& rm = g->remote[i];
     if (rm.state.load(std::memory_order_acquire) != 1) continue;
     int target = rm.target_task.load(std::memory_order_relaxed);
+    if (target < 0 || target >= ipc::kMaxTasks) continue;
+    const auto generation = g->epoch[target].load(std::memory_order_acquire);
     if (ipc::pid_of_task(target) >= 0) continue;
+    // A task id and the same pending slot may both be reused during the IPC lookup.
+    shm::Hold guard(g->window_lock);
+    if (g->epoch[target].load(std::memory_order_relaxed) != generation) continue;
     uint32_t exp = 1;
     if (rm.state.compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
       if (rm.target_task.load(std::memory_order_relaxed) == target) {
@@ -1899,6 +1916,9 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot) {
 }
 
 void reset_local() {
+  // exec discards the old image, including lazy slots that have not faulted yet.
+  // fork uses reset_lock_after_fork instead and retains the parent's mappings.
+  if (g) task_gone(ipc::current_task());
   bump_maps_gen();
   // Called during exec (single-threaded after fork): clear the spinlocks directly in case
   // another parent thread held them at the moment of fork(), matching vm::reset().
@@ -2673,8 +2693,71 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   return 0;
 }
 
+static void set_remote_pages(RemoteWindow& w, uint64_t lo, uint64_t hi, bool value) {
+  for (uint64_t i = (lo - kRemoteLo) / vm::kPage; i < (hi - kRemoteLo) / vm::kPage; ++i) {
+    const uint64_t bit = 1ull << (i % 64);
+    if (value) w.bits[i / 64] |= bit;
+    else w.bits[i / 64] &= ~bit;
+  }
+}
+
+// Called under window_lock. Skip directly past the first occupied page.
+static uint64_t reserve_remote(int task, uint64_t fixed, uint64_t len, uint64_t align) {
+  RemoteWindow*& w = g->windows[task];
+  if (!w) w = shm::make<RemoteWindow>();
+  const uint64_t start = fixed ? fixed : (w->cursor ? w->cursor : kRemoteLo);
+  for (int pass = 0; pass < (fixed ? 1 : 2); ++pass) {
+    uint64_t cur = pass ? kRemoteLo : start;
+    while (cur < kRemoteHi) {
+      cur = (cur + align - 1) & ~(align - 1);
+      if (cur > kRemoteHi - len || (pass && cur >= start)) break;
+      uint64_t p = cur;
+      for (; p < cur + len; p += vm::kPage) {
+        const uint64_t i = (p - kRemoteLo) / vm::kPage;
+        if (w->bits[i / 64] & (1ull << (i % 64))) break;
+      }
+      if (p == cur + len) {
+        set_remote_pages(*w, cur, p, true);
+        if (!fixed) w->cursor = p;
+        return cur;
+      }
+      if (fixed) break;
+      cur = p + vm::kPage;
+    }
+  }
+  return 0;
+}
+
+uint64_t remote_release_token(uint64_t addr, uint64_t len) {
+  if (!g || addr >= kRemoteHi || (addr < kRemoteLo && len <= kRemoteLo - addr)) return 0;
+  const int task = ipc::current_task();
+  return task >= 0 && task < ipc::kMaxTasks ? g->published[task].load(std::memory_order_acquire) : 0;
+}
+
+void remote_released(uint64_t addr, uint64_t len, uint64_t token) {
+  if (!token || !g || len > UINT64_MAX - addr) return;
+  const int task = ipc::current_task();
+  if (task < 0 || task >= ipc::kMaxTasks) return;
+  const uint64_t lo = vm::round_up(std::max(addr, kRemoteLo));
+  const uint64_t hi = vm::round_down(std::min(addr + len, kRemoteHi));
+  if (lo >= hi) return;
+  shm::Hold guard(g->window_lock);
+  // Never clear a newer publication or a slot still being trimmed.
+  if (g->published[task].load(std::memory_order_relaxed) != token || !g->windows[task]) return;
+  for (auto& rm : g->remote) {
+    if (rm.state.load(std::memory_order_acquire) && rm.target_task.load() == task &&
+        rm.addr.load() < hi && rm.end.load() > lo) return;
+  }
+  set_remote_pages(*g->windows[task], lo, hi, false);
+}
+
 void task_gone(int task) {
-  if (!g || task < 0) return;
+  if (!g || task < 0 || task >= ipc::kMaxTasks) return;
+  shm::Hold guard(g->window_lock);
+  g->epoch[task].fetch_add(1, std::memory_order_release);
+  if (!g->windows[task]) return;
+  memset(g->windows[task], 0, sizeof(RemoteWindow));
+  g->published[task].fetch_add(1, std::memory_order_release);
   for (int i = 0; i < kRemoteMaps; ++i) {
     RemoteMap& rm = g->remote[i];
     if (rm.state.load(std::memory_order_acquire) != 1 ||
@@ -2695,6 +2778,8 @@ void task_gone(int task) {
 int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask,
                      uint32_t flags, uint64_t offset, bool copy, int cur_prot, bool explicit_prot) {
   ensure_table();
+  if (!addr_io || target_task < 0 || target_task >= ipc::kMaxTasks) return 4;
+  const auto epoch = g->epoch[target_task].load(std::memory_order_acquire);
   if (ipc::pid_of_task(target_task) < 0) return 4;
   EntrySnapshot e{};
   int file_id = 0;
@@ -2720,6 +2805,17 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
                              : (offset > UINT64_MAX - len))) {
     port_gone(static_cast<uint64_t>(file_id));
     return 4;
+  }
+  // Match map_anon for sparse masks. Ignore bits above the remote window.
+  const uint64_t effective = mask & ((1ull << (64 - __builtin_clzll(kRemoteHi - 1))) - 1);
+  const uint64_t align = effective < vm::kPage ? vm::kPage : 1ull << (64 - __builtin_clzll(effective));
+  const uint64_t first = (kRemoteLo + align - 1) & ~(align - 1);
+  // Legacy callers use zero with flags == 0 for automatic allocation.
+  const uint64_t fixed = (flags & 1) ? 0 : *addr_io;
+  if (first >= kRemoteHi || len > kRemoteHi - first ||
+      (fixed && (fixed < kRemoteLo || fixed > kRemoteHi - len || (fixed & (align - 1))))) {
+    port_gone(static_cast<uint64_t>(file_id));
+    return 3;
   }
   const int eff_prot = (explicit_prot || (cur_prot & kExactProt) || cur_prot)
                            ? (cur_prot & 7) : (PROT_READ | PROT_WRITE);
@@ -2752,8 +2848,6 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
       return 3;
     }
   }
-  uint64_t align = vm::kPage;
-  if (mask && (mask & (mask + 1)) == 0 && mask + 1 > align) align = mask + 1;
   uint64_t addr = 0;
   int slot = -1;
   for (int pass = 0; pass < 2 && slot < 0; ++pass) {
@@ -2770,11 +2864,12 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
       }
     }
     if (slot < 0) continue;
-    if (g->remote_cursor < kRemoteLo || g->remote_cursor >= kRemoteHi) g->remote_cursor = kRemoteLo;
-    uint64_t cur = (g->remote_cursor + align - 1) & ~(align - 1);
-    if (cur + len > kRemoteHi) cur = kRemoteLo;
-    addr = cur;
-    g->remote_cursor = cur + len;
+    shm::Hold guard(g->window_lock);
+    if (g->epoch[target_task].load(std::memory_order_relaxed) != epoch ||
+        !(addr = reserve_remote(target_task, fixed, len, align))) {
+      slot = -1;
+      break;
+    }
     RemoteMap& rm = g->remote[slot];
     rm.state.store(3, std::memory_order_relaxed);
     rm.target_task.store(target_task, std::memory_order_relaxed);
@@ -2786,19 +2881,16 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     rm.copy = copy;
     rm.immutable = imm;
     rm.state.store(1, std::memory_order_release);
+    g->published[target_task].fetch_add(1, std::memory_order_release);
   }
   if (slot < 0) {
     port_gone(static_cast<uint64_t>(file_id));
-    ILOG(kVm, "remote map entry %llu into task %d failed: pending table full",
+    ILOG(kVm, "remote map entry %llu into task %d failed: target unavailable or no space",
          (unsigned long long)index, target_task);
     return 3;  // KERN_NO_SPACE
   }
-  // If the target exited while we were setting up the slot, cancel its pending mappings now.
-  if (ipc::pid_of_task(target_task) < 0) {
-    task_gone(target_task);
-    return 4;
-  }
-  (void)flags;
+  // IPC teardown owns cancellation. A stale sender must never cancel a reused task.
+  if (g->epoch[target_task].load(std::memory_order_acquire) != epoch) return 4;
   *addr_io = addr;
   ILOG(kVm, "remote map entry %llu into task %d -> %#llx+%#llx prot %d copy %d",
        (unsigned long long)index, target_task, (unsigned long long)addr, (unsigned long long)len,

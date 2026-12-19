@@ -174,10 +174,12 @@ int map_anon(uint64_t* addr, uint64_t len, uint64_t, uint32_t flags, int prot) {
 void note_ro_cache_write(uint64_t, uint64_t) {}
 void release(uint64_t addr, uint64_t len) {
   len = round_up(len);
+  const auto token = memobj::remote_release_token(addr, len);
   memobj::on_unmap(addr, len);
-  mmap(reinterpret_cast<void*>(addr), len, PROT_NONE,
-       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+  if (mmap(reinterpret_cast<void*>(addr), len, PROT_NONE,
+       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) return;
   mark(addr, len, false);
+  if (token) memobj::remote_released(addr, len, token);
   memobj::bump_maps_gen(addr, addr + len);
 }
 bool share_at(uint64_t src, uint64_t len, uint64_t dst) {
@@ -554,11 +556,38 @@ int main() {
     ipc::port_deallocate(port);
   }
 
+  {
+    uint64_t eid = 0;
+    uint32_t port = make_4page_entry(0x53, &eid);
+    const uint64_t at = 0x410800000ull;
+    auto reserve = [&](int task) {
+      uint64_t addr = at;
+      int kr = memobj::map_entry_remote(task, eid, &addr, vm::kPage, 0, 0, 0, true, PROT_READ);
+      check(addr == at, "fixed remote map preserves address");
+      return kr;
+    };
+    check(reserve(1) == 0 && reserve(1) == 3, "pending remote reservation is exclusive");
+    check(reserve(2) == 0, "independent target window");
+    memobj::task_gone(2);
+    check(memobj::on_remote_fault(at) && reserve(1) == 3, "realized mapping remains reserved");
+    check(*reinterpret_cast<volatile uint8_t*>(at) == 0x53, "collision preserves live data");
+    unmap_backing(at, vm::kPage);
+    check(reserve(1) == 0, "successful deallocation releases the reservation");
+    memobj::reset_local();
+    check(!memobj::on_remote_fault(at) && reserve(1) == 0, "exec drops old lazy reservations");
+    unmap_backing(at, vm::kPage);
+    ipc::port_deallocate(port);
+  }
+
   // 1. Prefix partial deallocation: unmap page 0 of [0..4), keep pages [1..4).
   {
     uint64_t eid = 0;
     uint32_t port = make_4page_entry(0x10, &eid);
     uint64_t invalid = 0;
+    check(memobj::map_entry_remote(1, eid, &invalid, 1ull << 32, 0, 1, 0, false, PROT_READ) == 3 &&
+              invalid == 0, "oversize remote range rejected before backing growth");
+    check(memobj::map_entry_remote(1, eid, &invalid, vm::kPage, 1ull << 32, 1, 0, false, PROT_READ) == 3 &&
+              invalid == 0, "remote alignment cannot cross the window end");
     const uint64_t beyond = uint64_t{1} << 63;
     check(memobj::map_entry_remote(1, eid, &invalid, vm::kPage, 0, 1, beyond, false, PROT_READ) == 4 &&
               invalid == 0, "remote mapping rejects an unrepresentable file offset");
