@@ -4,6 +4,10 @@
 
 ## 接手点
 
+本轮续修已到 d0e1cfd。读文末的 P0-6 和 IOKit、网络记录。GitHub 只更新 codex/helper-exit，GitHub 为按阶段发布的源码树快照，详细提交在本地分支和 audit-p0/audit-p0.bundle。continuation/github-checkpoint.txt 在推送并核对后记录本地提交、远端提交、共用树三个字段。先核对 git status 和远端 SHA，远端若有独立写入先合并，禁止强推。
+
+优先继续复核 fork 后远端窗口、SETEXEC 的宿主线程和映射清理、IOConnect 自动清理时的地址归属。继续追踪 Antigravity 的 scaler、hostlink、文件系统与 fwprep 修改。网络发送控制记录当前上限 1 MiB。下一阶段需覆盖并发退出、退场后立即再打开、失效用户页、不同宿主页大小和内存压力。所有新用例均未运行。
+
 前一轮源码从 c94e18b 至 cc7ad41，共 16 次源码提交。按模块看下面的逐项记录。固定交接目录的 audit-p0 保存本轮快照，daily-kernel 下旧的补丁和包截止 c94e18b。最新源码和进度以分支为准。不能混用旧内核与新 GPU 宿主，后续设备验收须配套冷启动。
 
 | 审计项 | 进度 | 仍需处理 |
@@ -13,7 +17,7 @@
 | P0-3 | 发送快照、接收映射失败、回复边界、短接收及写失败清理已改 | 核对 OOL 上限及动态内存峰值、MIG 服务内 OOL、并发地址/名称复用及死名转换压力测试 |
 | P0-4 | 访存原语、Mach 头、select/poll、sysctl、spawn、exec、wait4、Mach 接收和 kevent 部分路径已改 | 排查 signals、proc 剩余入口和 vm 回收环 |
 | P0-5 | 线程对象生命周期、事件 worker 重试、ulock、sem 中断、exec 停线程已改 | 并发退场、SETEXEC、共享锁、故障注入及设备验证 |
-| P0-6 | fileport 标志、IOSurface 延迟释放及清页、远端分配、共享池拆分合并、互斥锁回收已改 | fork 地址继承、并发回收、IOKit、fileport 降级路径及压力验证 |
+| P0-6 | fileport、IOSurface、远端分配、共享池、互斥锁及 IOKit 已有源码修复 | fork 地址继承、并发回收、IOKit 退场和映射复用、fileport 降级路径及压力验证 |
 
 5ccedb5 之后的续修见文末。Mach 接收回写、栈式放置、kevent 事件与工作线程回调访存已改。P0-5 本轮从 853f587 续修。下一步先复核文末的 exec 退场、共享锁及恢复验证事项，再查 kernel/signals.cpp 及 kernel/vm.cpp 回收环。head、tail、busy 是共享原子字，不能简单用普通 memcpy 代替。继续暂缓编译验证，逐项维护本文档。
 
@@ -146,3 +150,9 @@
 - P0-4 HID FastPath 在共享传感器锁内只获取 116 字节快照，解锁后通过保护写入复制事件，最后用释放屏障和可恢复的单字存储发布长度。用户撤销映射时返回错误。已补独立宿主桩，未运行，需要设备确认信号恢复和并发读序。
 
 - P0-6 IOKit reset_after_fork 同时清除旧 HID 队列、通知名、owner 和 EvGlobals 地址。EvGlobals 在 HID 锁内只发布成功分配的地址。普通 exec 和 fork/spawn 已走该入口，SETEXEC 原路径没有完整重置 GPU/IOSurface/IOKit，不能直接重建仍有后台线程使用的锁，留待复核。未运行。
+
+- Antigravity fce74ea / P0-4 复查 connectx。保留 WebKit Networking 对 IPv4/IPv6 UDP 443 的既有策略，端点、套接字地址和 PF_SYSTEM 控制 ID 使用有界快照，写回连接标识和字节数使用 copy_out。网络操作成功后如输出失败只返回 EFAULT，不回滚已建立的连接。socktest 加两种读取失败，未运行。
+
+- P0-4 accept、getsockname、getpeername 和 recvfrom 先快照地址容量，使用对齐的内核临时缓冲翻译地址，按原容量安全写回并返回实际长度。accept 输出失败在登记 socket 元数据前关闭新 fd。补充短缓冲与长度故障用例，未运行。recvmsg 和控制数据另查。
+
+- P0-4 sendmsg/recvmsg 快照消息头与 iovec，常见 8 项以内走栈。发送控制数据限制在 1 MiB 以内并完整快照，控制 socket 不再直接拼接客体指针。接收端先翻译控制数据，地址、长度、标志或控制记录写入失败时关闭已收取的 SCM_RIGHTS。补充三种输入故障用例，另用管道 EOF 检查输出失败后的描述符回收，未运行。异常输出可有部分可见，仍需关注并发关闭及描述符复用。

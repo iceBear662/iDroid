@@ -170,16 +170,22 @@ uint32_t net_ipv4_source() {
   }
   return route_addr;
 }
+static uint64_t unreadable_address, unwritable_address;
 bool copy_in(void* dst, uint64_t src, size_t n) {
-  if (!vm::range_in_guest(src, n)) return false;
+  if (src == unreadable_address || !vm::range_in_guest(src, n)) return false;
   memcpy(dst, reinterpret_cast<void*>(src), n);
   return true;
 }
 bool copy_out(uint64_t dst, const void* src, size_t n) {
-  if (!vm::range_in_guest(dst, n)) return false;
+  if (dst == unwritable_address || !vm::range_in_guest(dst, n)) return false;
   memcpy(reinterpret_cast<void*>(dst), src, n);
   return true;
 }
+}
+
+namespace idroid {
+bool guest_read(void* dst, uint64_t src, uint64_t n) { return !n || trap::copy_in(dst, src, n); }
+bool guest_write(uint64_t dst, const void* src, uint64_t n) { return !n || trap::copy_out(dst, src, n); }
 }
 
 using namespace idroid;
@@ -885,6 +891,15 @@ int main() {
   uint16_t port = 0;
   memcpy(&port, gmem + kAddr + 2, sizeof port);
   check("getsockname", r.err == 0 && port != 0);
+  trap::unreadable_address = G(kLen);
+  check("socket address length fault",
+        call(B_getsockname, {static_cast<uint64_t>(listener), G(kAddr), G(kLen)}).err == darwin::EFAULT_);
+  trap::unreadable_address = 0;
+  *P<uint32_t>(kLen) = 1;
+  gmem[kAddr + 1] = 0x5a;
+  check("short socket address reports actual length without overwriting the next byte",
+        !call(B_getsockname, {static_cast<uint64_t>(listener), G(kAddr), G(kLen)}).err &&
+        *P<uint32_t>(kLen) == 16 && gmem[kAddr + 1] == 0x5a);
   r = call(B_listen, {static_cast<uint64_t>(listener), 8});
   check("listen", r.err == 0);
 
@@ -1359,6 +1374,13 @@ int main() {
       sm->count = 1;
       sm->control = G(4200);
       sm->control_len = sizeof sc;
+      for (auto off : {4300, 4128, 4200}) {
+        trap::unreadable_address = G(off);
+        auto bad = call(B_sendmsg, {static_cast<uint64_t>(sp[0]), G(4300), 0});
+        check("sendmsg rejects unreadable header, vector or control record",
+              bad.err == darwin::EFAULT_ && !readable(sp[1], 0));
+      }
+      trap::unreadable_address = 0;
       idroid::trap::pending_receiver = ru;
       auto denied = call(B_sendmsg, {static_cast<uint64_t>(sp[0]), G(4300), 0});
       check("SCM_RIGHTS rejects a pending open receiver", denied.err == 9 && !readable(sp[1], 0));
@@ -1374,7 +1396,33 @@ int main() {
         rm->count = 1;
         rm->control = G(4500);
         rm->control_len = 64;
-        auto rr = call(B_recvmsg, {static_cast<uint64_t>(sp[1]), G(4800), 0});
+        // A failing control copy must discard the received write end.
+        // EOF on the read end proves that no hidden duplicate remains.
+        int ends[2];
+        if (pipe(ends) == 0) {
+          memcpy(gmem + 4200 + 12, &ends[1], 4);
+          auto sent_pipe = call(B_sendmsg, {static_cast<uint64_t>(sp[0]), G(4300), 0});
+          close(ends[1]);
+          memcpy(gmem + 4200 + 12, &ru, 4);
+          if (!sent_pipe.err) {
+            // The first datagram is the original socket. Reject its output,
+            // then the pipe's, then enqueue the socket again for the test below.
+            trap::unwritable_address = G(4500);
+            for (int i = 0; i < 2; ++i) {
+              rm->control_len = 64;
+              auto bad = call(B_recvmsg, {static_cast<uint64_t>(sp[1]), G(4800), 0x80});
+              check("receive control output fault", bad.err == darwin::EFAULT_);
+            }
+            trap::unwritable_address = 0;
+            char byte;
+            check("discard received rights after failed output",
+                  fcntl(ends[0], F_SETFL, O_NONBLOCK) == 0 && read(ends[0], &byte, 1) == 0);
+            rm->control_len = 64;
+            check("resend after output fault", !call(B_sendmsg, {static_cast<uint64_t>(sp[0]), G(4300), 0}).err);
+          }
+          close(ends[0]);
+        }
+        auto rr = call(B_recvmsg, {static_cast<uint64_t>(sp[1]), G(4800), 0x80});
         if (rr.err == 0 && rm->control_len >= 16) {
           int rx_fd = -1;
           memcpy(&rx_fd, gmem + 4500 + 12, 4);
@@ -2461,6 +2509,13 @@ int main() {
     if (!s4.err) {
       darwin_in(kAddr, htons(443), htonl(INADDR_LOOPBACK));
       *P<ConnectxEndpoints>(kData) = {0, 0, 0, G(kAddr), 16};
+      trap::unreadable_address = G(kData);
+      check("connectx endpoint snapshot fault",
+            call(B_connectx, {s4.v0, G(kData), 0, 0, 0, 0, 0, 0}).err == darwin::EFAULT_);
+      trap::unreadable_address = G(kAddr);
+      check("connectx address snapshot fault",
+            call(B_connectx, {s4.v0, G(kData), 0, 0, 0, 0, 0, 0}).err == darwin::EFAULT_);
+      trap::unreadable_address = 0;
       check("WebKit connectx blocks IPv4 UDP:443 with ENETUNREACH",
             call(B_connectx, {s4.v0, G(kData), 0, 0, 0, 0, 0, 0}).err == darwin::err(ENETUNREACH));
       close(static_cast<int>(s4.v0));
