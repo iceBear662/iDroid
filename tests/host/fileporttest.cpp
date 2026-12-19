@@ -116,7 +116,18 @@ static void read_only() {
     fileport::port_gone(key);
     assert(fileport::copy(key) < 0 && errno == EBADF);
   }
+  // Fill the inherited queues so this also covers sender exit with a
+  // private queue. The relay holds the queue, not a POSIX file duplicate.
+  int extra = dup(fd);
+  assert(extra >= 0);
   sender_exit(fd);
+  uint64_t pinned[8];
+  for (auto& key : pinned) {
+    key = fileport::keep(extra);
+    assert(key);
+  }
+  sender_exit(extra);
+  for (auto key : pinned) fileport::port_gone(key);
 }
 
 // A child can send a socket, exit, and leave a valid port behind. Conversely
@@ -237,6 +248,7 @@ int main() {
     read_only();
     record_lock();
     lifetime(false);
+    lifetime(true);  // default configuration, including pidfd-capable hosts
     _exit(0);
   }
   reap(child);

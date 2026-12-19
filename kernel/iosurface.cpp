@@ -728,15 +728,44 @@ void unpin_local(uint32_t id) {
   }
 }
 
-void release_ram(uint32_t id, uint64_t ram_at, uint64_t ram_len) {
-  // Its memory back to the system, and zeros for the surface that takes the part next.
+bool clear_ram(uint64_t at, uint64_t len) {
   int fd = -1;
-  uint64_t ram_size = 0;
-  if (gpu::surface_ram(&fd, &ram_size))
-    fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
+  uint64_t size = 0;
+  if (!gpu::surface_ram(&fd, &size) || at > size || len > size - at ||
+      at > INT64_MAX || len > INT64_MAX - at) return false;
+  int rc;
+  do {
+    rc = fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                   static_cast<off_t>(at), static_cast<off_t>(len));
+  } while (rc && errno == EINTR);
+  if (!rc) return true;
+  // Some hosts cannot punch holes. Never reuse dirty pixels or a stale
+  // state page, even on short writes or when the backing becomes unavailable.
+  static constexpr uint8_t zeros[16384] = {};
+  while (len) {
+    ssize_t n = pwrite(fd, zeros, std::min<uint64_t>(len, sizeof zeros), static_cast<off_t>(at));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    at += n;
+    len -= n;
+  }
+  return true;
+}
+
+void release_ram(uint32_t id, uint64_t ram_at, uint64_t ram_len) {
+  const bool cleared = clear_ram(ram_at, ram_len);
   shm::Hold h(g->lock);
-  for (auto& s : g->s)
-    if (s.used && s.dying && s.id == id) s.used = false;
+  for (auto& s : g->s) {
+    if (!s.used || !s.dying || s.id != id || s.ram_at != ram_at || s.ram_len != ram_len) continue;
+    if (cleared) {
+      s.used = false;
+    } else if (!s.retry) {
+      s.on_gpu = false;  // GPU release is complete, only clearing remains.
+      s.retry = true;
+      g->retries.fetch_add(1, std::memory_order_relaxed);
+    }
+    break;
+  }
 }
 
 // Only a later create triggers a retry. Do not poll in the background or
@@ -748,6 +777,7 @@ void retry_surface() {
   if (clock_gettime(CLOCK_MONOTONIC, &ts)) return;
   const uint64_t now = uint64_t(ts.tv_sec) * 1000000000ull + ts.tv_nsec;
   uint32_t id = 0, slot = 0;
+  bool probe = false;
   {
     shm::Hold h(g->lock);
     if (now < g->next_probe_ns) return;
@@ -756,16 +786,17 @@ void retry_surface() {
       const Surface& s = g->s[slot];
       if (!s.used || !s.dying || !s.retry) continue;
       id = s.id;
+      probe = s.on_gpu;
       g->next_probe_ns = now + 250000000ull;
       break;
     }
   }
-  if (!id || !gpu::surface_gone(id, true)) return;
+  if (!id || (probe && !gpu::surface_gone(id, true))) return;
   uint64_t at, len;
   {
     shm::Hold h(g->lock);
     Surface& s = g->s[slot];
-    if (!s.used || !s.dying || !s.retry || s.id != id) return;
+    if (!s.used || !s.dying || !s.retry || s.id != id || s.on_gpu != probe) return;
     s.retry = false;
     g->retries.fetch_sub(1, std::memory_order_relaxed);
     at = s.ram_at;

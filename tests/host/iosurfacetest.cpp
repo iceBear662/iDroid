@@ -1776,7 +1776,27 @@ int main() {
             uint32_t next = 0;
             memcpy(&next, retry.data() + 0x18, 4);
             const uint64_t rel_next[6] = {next};
+            uint64_t pixels = 0, old_at = 0;
+            memcpy(&pixels, retry.data(), 8);
+            check(iosurface::ram_pixels(next, pixels, 1, &old_at), "locate recyclable pixels");
+            *reinterpret_cast<uint8_t*>(pixels) = 0xa5;
+            gpu::g_ram_fd = -1;
             iosurface::trap(5, rel_next);
+            gpu::g_ram_fd = ram_fd;
+            std::vector<uint8_t> fresh;
+            check(iosurface::method(0, {}, "", &p, out, fresh) == 0 && fresh.size() >= 0x1c,
+                  "create with a pending RAM cleanup");
+            if (fresh.size() >= 0x1c) {
+              uint32_t fresh_id = 0;
+              uint64_t new_at = 0;
+              memcpy(&pixels, fresh.data(), 8);
+              memcpy(&fresh_id, fresh.data() + 0x18, 4);
+              check(iosurface::ram_pixels(fresh_id, pixels, 1, &new_at) &&
+                        (new_at != old_at || !*reinterpret_cast<uint8_t*>(pixels)),
+                    "failed cleanup cannot expose uncleared pixels");
+              const uint64_t rel_fresh[6] = {fresh_id};
+              iosurface::trap(5, rel_fresh);
+            }
           }
         }
         gpu::g_ram_fd = -1;

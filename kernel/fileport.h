@@ -15,7 +15,7 @@ bool raise_open_files(rlimit& was, rlimit& now);
 bool is_endpoint(int fd);
 bool is_internal_fd(int fd);
 
-// Called once before the first guest fork. Pidfd hosts need no relay.
+// Called before the first guest fork. try_pidfd allows fallback if the relay fails.
 void init(bool try_pidfd = true);
 void before_fork();
 void after_fork(bool child);

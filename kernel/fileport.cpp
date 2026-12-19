@@ -70,6 +70,7 @@ bool private_pair(int& first, int& second, int minimum = kPrivate) {
 // the descriptor sent with SCM_RIGHTS. Every child inherits only the request
 // endpoint. A private reply socket keeps concurrent callers' replies separate.
 int client = -1, server = -1;
+bool pidfd_fallback;
 std::mutex server_lock;
 struct Held {
   uint64_t key;
@@ -205,7 +206,12 @@ void* serve(void*) {
     } else {
       error = EBADF;
     }
-    send_packet(reply, {key, op, error}, result, -1, MSG_DONTWAIT);
+    if (!send_packet(reply, {key, op, error}, result, -1, MSG_DONTWAIT) &&
+        op == Op::Store && !error && h.key == key) {
+      // No successful reply means the sender cannot publish this key.
+      close(h.fd);
+      h = {};
+    }
   }
   return nullptr;
 }
@@ -305,7 +311,8 @@ void init(bool try_pidfd) {
     if (!private_pair(q.send, q.receive, nshared ? kPrivate : 2048)) break;
     ++nshared;
   }
-  if (try_pidfd && can_duplicate()) return;
+  // pidfd_getfd depends on the sender remaining alive. Keep an independent
+  // reference in the initial process before publishing private fileports.
   if (private_pair(client, server)) {
     pthread_t t;
     if (!setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout) &&
@@ -317,9 +324,8 @@ void init(bool try_pidfd) {
     close(server);
     server = client = -1;
   }
-  // Same-process duplication still works. Let the host return the real
-  // pidfd error to a cross-process caller instead of stopping the boot.
-  logf("fileport: relay unavailable");
+  pidfd_fallback = try_pidfd && can_duplicate();
+  logf("fileport: relay unavailable, pidfd fallback %s", pidfd_fallback ? "enabled" : "disabled");
 }
 
 void before_fork() {
@@ -420,6 +426,7 @@ int copy(uint64_t key) {
   std::lock_guard<std::mutex> lock(local_lock);
   Entry e;
   int remote = -1;
+  bool local = false;
   {
     shm::Hold hold(table->lock);
     e = table->entries[key % kSlots];
@@ -428,10 +435,19 @@ int copy(uint64_t key) {
       return -1;
     }
     if (!e.owner) return peek_file(e.fd);
-    // Keep the owner from recycling e.fd until the host has taken a reference.
-    if (e.owner != getpid() && client < 0) remote = pidfd::duplicate(e.owner, e.fd);
+    // A host PID may have been recycled while the relay kept the port
+    // alive. Only a matching local generation owns this descriptor number.
+    auto it = owned.find(key);
+    local = e.owner == getpid() && it != owned.end() && it->second == e.fd;
+    if (!local && client < 0) {
+      if (!pidfd_fallback || e.owner == getpid()) {
+        errno = EBADF;
+        return -1;
+      }
+      remote = pidfd::duplicate(e.owner, e.fd);
+    }
   }
-  if (e.owner != getpid()) {
+  if (!local) {
     if (client >= 0) remote = request(key, Op::Copy);
     if (remote < 0) return -1;
     if (!e.queued) {
