@@ -97,6 +97,10 @@ bool copy_out(uint64_t dst, const void* src, size_t n) {
 }
 }  // namespace trap
 
+extern "C" int idroid_guest_store32(void* addr, uint32_t value) {
+  return trap::copy_out(reinterpret_cast<uint64_t>(addr), &value, sizeof value) ? 0 : -1;
+}
+
 static bool g_test_mac = false;
 
 namespace identity {
@@ -374,6 +378,12 @@ uint32_t io_iterator_port(uint64_t* key) {
   return 0x4000 + static_cast<uint32_t>(*key);
 }
 bool io_iterator_alive(uint64_t) { return true; }
+uint32_t io_connect_port(uint64_t* key) {
+  static std::atomic<uint32_t> next{1};
+  *key = next.fetch_add(1);
+  return 0x4000 + static_cast<uint32_t>(*key);
+}
+bool io_connect_alive(uint64_t) { return true; }
 bool io_interest_alive(uint64_t) { abort(); }
 bool io_interest_notify(uint64_t, uint32_t, const void*, uint32_t) { abort(); }
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {

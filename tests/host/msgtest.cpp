@@ -1717,7 +1717,13 @@ int main(int argc, char** argv) {
 
   {
     uint64_t key = 0, data = 0;
-    uint32_t name = ipc::io_iterator_port(&key);
+    uint32_t name = ipc::io_connect_port(&key);
+    check(name && key && ipc::io_connect_alive(key) &&
+              ipc::kobject_of(name, &data) == mig::Kobj::kIoConnect && data == key,
+          "connection carries the owning port generation");
+    ipc::port_deallocate(name);
+    check(!ipc::io_connect_alive(key), "connection retirement visible across tasks");
+    name = ipc::io_iterator_port(&key);
     check(name && key && ipc::io_iterator_alive(key) &&
               ipc::kobject_of(name, &data) == mig::Kobj::kIoIterator && data == key,
           "iterator lookup carries its full generation");

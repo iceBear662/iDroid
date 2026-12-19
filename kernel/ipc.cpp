@@ -2849,6 +2849,26 @@ static uint32_t io_object_id(uint64_t node) {
   return id;
 }
 
+uint32_t io_connect_port(uint64_t* key) {
+  IpcHold h;
+  const uint32_t id = alloc_port(Kind::kKobj);
+  Port& p = g->ports[id];
+  p.kobj = mig::Kobj::kIoConnect;
+  // Preserve all generation bits and leave the high GPU event tag clear.
+  static_assert(kMaxPorts <= 65536);
+  *key = p.kobj_data = (uint64_t{p.gen} << 16) | id;
+  p.srights = 1;
+  return insert(id, R_SEND);
+}
+
+bool io_connect_alive(uint64_t key) {
+  IpcHold h;
+  const uint32_t id = static_cast<uint16_t>(key);
+  return id && id < kMaxPorts && g->ports[id].used && g->ports[id].alive &&
+         g->ports[id].kobj == mig::Kobj::kIoConnect && g->ports[id].kobj_data == key &&
+         (key >> 16) == g->ports[id].gen;
+}
+
 uint32_t io_iterator_port(uint64_t* key) {
   IpcHold h;
   const uint32_t id = alloc_port(Kind::kKobj);

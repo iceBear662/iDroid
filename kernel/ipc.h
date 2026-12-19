@@ -267,6 +267,8 @@ uint64_t io_matching_create(uint32_t wake_port);
 // Iterators use the global port generation + id as their process-local table key.
 uint32_t io_iterator_port(uint64_t* key);
 bool io_iterator_alive(uint64_t key);
+uint32_t io_connect_port(uint64_t* key);
+bool io_connect_alive(uint64_t key);
 void io_interest_cancel(uint64_t key);
 bool io_interest_alive(uint64_t key);
 bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size);

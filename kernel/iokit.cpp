@@ -1913,7 +1913,19 @@ struct Connection {
   uint32_t* fast_path = nullptr;  // a FastPath client's mapping: u32 size, then the latest event
   int package_fd = -1;  // to the daemon of a package's service (iokit_package.h); -1: none, or lost
 };
-ObjectList<Connection> g_conns;
+struct ConnectionSlot {
+  Connection value{};
+  uint64_t key = 0;
+  unsigned users = 0;
+  bool closing = false;
+  bool explicit_close = false;
+  ConnectionSlot* next = nullptr;
+};
+ObjectList<ConnectionSlot> g_slots;
+Lock g_conn_lock;
+std::map<uint64_t, ConnectionSlot*> g_conns;
+ConnectionSlot* g_free_conn;
+uint64_t g_conn_cursor;
 
 // One request at a time on a connection to a package's daemon, whichever thread asks.
 std::mutex g_package_locks[16];
@@ -2892,6 +2904,8 @@ void swap_end(Swap swap) {
 }
 
 extern std::mutex g_hid_lock;  // (input, below)
+uint64_t g_hid_sys_mem;
+void reset_hid_clients();
 }  // namespace
 
 uint64_t g_cursor_hash = 0;
@@ -2963,11 +2977,19 @@ void reset_after_fork() {
   // child inherits no iterator rights and must not walk those nodes.
   new (&g_iters) std::map<uint64_t, Iterator>();
   new (&g_iter_scan) std::deque<uint64_t>();
-  g_conns.reset_after_fork();
+  g_slots.reset_after_fork();
+  new (&g_conn_lock) Lock();
+  new (&g_conns) std::map<uint64_t, ConnectionSlot*>();
+  g_conn_cursor = 0;
+  g_free_conn = nullptr;
   // A child has none of its parent's connections (its ports are not the child's): what it
   // would send to a package's daemon would mix with the parent's.
   for (std::mutex& m : g_package_locks) new (&m) std::mutex();
-  for (uint64_t i = 0; Connection* c = g_conns.at(i); ++i) close_package(*c);
+  for (uint64_t i = 0; ConnectionSlot* slot = g_slots.at(i); ++i) {
+    close_package(slot->value);
+    slot->next = g_free_conn;
+    g_free_conn = slot;
+  }
   new (&g_load_lock) Lock();
   if (!g_loaded.load(std::memory_order_relaxed)) {  // another thread of the parent's was at it, perhaps
     new (&g_nodes) std::vector<Node>();
@@ -2993,6 +3015,7 @@ void reset_after_fork() {
   // Held, perhaps, by the parent's panel link and button threads, which are not here.
   new (&g_front.lock) std::mutex();
   new (&g_hid_lock) std::mutex();
+  reset_hid_clients();
 }
 
 namespace {
@@ -3040,6 +3063,12 @@ struct HidService {
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
+void reset_hid_clients() {
+  // A parent's provider list can be mid-resize. Client mappings and
+  // notification names belong to the old VM and IPC namespace.
+  new (&g_hid) std::vector<HidService>();
+  g_hid_sys_mem = 0;
+}
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
@@ -4650,10 +4679,103 @@ bool disk_node(const char* name, bool* raw, uint32_t* rdev) {
   return false;
 }
 
+namespace {
+
+// The last in-flight call owns teardown. No table lock is held during
+// host IPC, fd close, GPU shutdown or guest VM operations.
+void finish_connection(ConnectionSlot* slot) {
+  Connection& c = slot->value;
+  if (g_nodes[c.node].hotplug()) {
+    std::lock_guard<std::mutex> hold(g_hid_lock);
+    HidService& d = *hid_service(c.node);
+    if (d.owner == slot->key) {
+      d.owner = UINT64_MAX;
+      d.queue = nullptr;
+      d.notify_port = 0;
+    }
+  }
+  // The last send right may have died long ago. Its guest address can
+  // have been reused since then: only the explicit close owns the unmap.
+  if (slot->explicit_close) {
+    if (c.report_queue) vm::deallocate(c.report_queue, kHidQueueBytes);
+    release_fast_path(c);
+  }
+  if (conforms(g_nodes[c.node], gpu::kServiceClass)) gpu::close(c.type);
+  close_package(c);
+  Hold hold(g_conn_lock);
+  slot->next = g_free_conn;
+  g_free_conn = slot;
+}
+
+struct ConnectionPin {
+  ConnectionSlot* slot = nullptr;
+  explicit ConnectionPin(uint64_t key, bool closing = false, bool explicit_close = false) {
+    if (!key || (key & gpu::kEventPortTag)) return;
+    Hold hold(g_conn_lock);
+    auto it = g_conns.find(key);
+    if (it == g_conns.end()) return;
+    slot = it->second;
+    ++slot->users;
+    if (closing) {
+      slot->closing = true;
+      slot->explicit_close = explicit_close;
+      g_conns.erase(it);
+    }
+  }
+  ConnectionPin(const ConnectionPin&) = delete;
+  ConnectionPin& operator=(const ConnectionPin&) = delete;
+  ~ConnectionPin() {
+    if (!slot) return;
+    {
+      Hold hold(g_conn_lock);
+      if (--slot->users || !slot->closing) return;
+    }
+    finish_connection(slot);
+  }
+  Connection* get() const { return slot ? &slot->value : nullptr; }
+};
+
+void collect_connections() {
+  uint64_t keys[2];
+  size_t count = 0;
+  {
+    Hold hold(g_conn_lock);
+    if (g_conns.empty()) return;
+    auto it = g_conns.upper_bound(g_conn_cursor);
+    count = std::min<size_t>(2, g_conns.size());
+    for (size_t i = 0; i < count; ++i) {
+      if (it == g_conns.end()) it = g_conns.begin();
+      keys[i] = g_conn_cursor = it++->first;
+    }
+  }
+  for (size_t i = 0; i < count; ++i) {
+    if (!ipc::io_connect_alive(keys[i])) {
+      ConnectionPin retired(keys[i], true);
+    }
+  }
+}
+
+uint32_t publish_connection(Connection c) {
+  uint64_t key = 0;
+  const uint32_t name = ipc::io_connect_port(&key);
+  Hold hold(g_conn_lock);
+  ConnectionSlot* slot = g_free_conn;
+  if (slot) g_free_conn = slot->next;
+  else slot = g_slots.at(g_slots.add());
+  *slot = ConnectionSlot{};
+  slot->value = c;
+  slot->key = key;
+  g_conns.emplace(key, slot);
+  return name;
+}
+
+}  // namespace
+
 uint64_t user_client_trap(const uint64_t* a) {
   load();
   uint64_t data = 0;
-  const Connection* conn = ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) == Kobj::kIoConnect ? g_conns.at(data) : nullptr;
+  ConnectionPin pin(ipc::kobject_of(static_cast<uint32_t>(a[0]), &data) == Kobj::kIoConnect ? data : 0);
+  const Connection* conn = pin.get();
   if (!conn) return static_cast<uint32_t>(kIOReturnBadArgument);
   const std::string& cls = g_nodes[conn->node].cls;
   if (cls == "IOSurfaceRoot") return iosurface::trap(static_cast<uint32_t>(a[1]), a + 2);
@@ -4667,7 +4789,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   int node = kind == Kobj::kIoObject ? static_cast<int>(rq.kobj_data) : -1;
   const uint32_t object_generation = rq.kobj_data >> 32;
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
-  Connection* const conn = kind == Kobj::kIoConnect ? g_conns.at(rq.kobj_data) : nullptr;
+  ConnectionPin pin(kind == Kobj::kIoConnect ? rq.kobj_data : 0, rq.id == 2816, true);
+  Connection* const conn = pin.get();
   auto need_node = [&]() {
     if (node < 0) { out.ret = kIOReturnBadArgument; return false; }
     return true;
@@ -5040,6 +5163,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (!rd.ok()) { out.ret = kIOReturnBadArgument; return true; }
       if (c.type == kHidFastPathClientType) {
         if (mtype != 0) { out.ret = kIOReturnUnsupported; return true; }
+        std::lock_guard<std::mutex> lock(package_lock(rq.kobj_data));
         if (!c.fast_path) {
           uint64_t addr = 0;
           if (vm::map_anon(&addr, kFastPathBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
@@ -5054,13 +5178,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (conforms(n, "IOHIDSystem")) {
         // Shared EvGlobals memory page for WindowServer's IOHIDCreateSharedMemory.
-        static uint64_t g_hid_sys_mem = 0;
+        std::lock_guard<std::mutex> hold(g_hid_lock);
         constexpr uint64_t kHidSysBytes = 64 * 1024;
         if (!g_hid_sys_mem) {
-          if (vm::map_anon(&g_hid_sys_mem, kHidSysBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
+          uint64_t addr = 0;
+          if (vm::map_anon(&addr, kHidSysBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
             out.ret = kIOReturnNoMemory;
             return true;
           }
+          g_hid_sys_mem = addr;
         }
         out.u64(g_hid_sys_mem);
         out.u64(kHidSysBytes);
@@ -5137,7 +5263,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2864:  // io_connect_unmap_memory_from_task: the queue stays (one client, one mapping)
-      if (conn) release_fast_path(*conn);
+      if (conn && conn->type == kHidFastPathClientType) {
+        std::lock_guard<std::mutex> lock(package_lock(rq.kobj_data));
+        release_fast_path(*conn);
+      }
       return true;
     case 2818: case 2867:  // io_connect_set_notification_port(_64)(type, port, reference)
       if (conn && conforms(g_nodes[conn->node], "IOHIDEventService")) {
@@ -5164,31 +5293,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
       // set_properties, connect_set_properties,
       // service_close, wait_quiet(_with_options), acknowledge_notification
-      if (rq.id == 2816 && conn && g_nodes[conn->node].cls == "IOHIDResource") {
-        if (conn->report_queue) vm::deallocate(conn->report_queue, kHidQueueBytes);
-        conn->report_queue = 0;
-        conn->home_button = false;
-      }
-      if (rq.id == 2816 && conn) {
-        auto& cn = *conn;
-        if (g_nodes[cn.node].hotplug()) {
-          std::lock_guard<std::mutex> hold(g_hid_lock);
-          HidService& d = *hid_service(cn.node);
-          if (d.owner == rq.kobj_data) {
-            d.owner = UINT64_MAX;
-            d.queue = nullptr;
-            d.notify_port = 0;
-          }
-          if (cn.report_queue) vm::deallocate(cn.report_queue, kHidQueueBytes);
-          cn.report_queue = 0;
-        }
-        if (conforms(g_nodes[conn->node], gpu::kServiceClass)) gpu::close(conn->type);
-        release_fast_path(*conn);
-        if (!g_nodes[conn->node].socket.empty()) {
-          std::lock_guard<std::mutex> hold(package_lock(rq.kobj_data));
-          close_package(*conn);  // which its daemon sees as the client's end
-        }
-      }
+      // For 2816 the pin detached the connection before dispatch.
       if (rq.id == 2828 || rq.id == 2821) {
         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
         if (n >= 0 && (g_nodes[n].cls == "AppleARMBacklight" || conforms(g_nodes[n], "IOHIDEventService"))) {
@@ -5239,6 +5344,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
+      collect_connections();
       const bool gpu_client = conforms(g_nodes[node], gpu::kServiceClass);
       if (gpu_client) {
         if (int32_t r = gpu::open(type)) { out.ret = r; return true; }
@@ -5256,8 +5362,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
       }
-      const uint64_t opened = g_conns.add(node, type, generation);
-      g_conns.at(opened)->package_fd = package_fd;
+      Connection opened{node, type, generation};
+      opened.package_fd = package_fd;
       if (hid_client && type != kHidFastPathClientType) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
         HidService* h = hid_service(node);
@@ -5271,7 +5377,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         hostlink::set_input_sink(input_from_host);
         hostlink::start();
       }
-      out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, opened));
+      out.ports.push_back(publish_connection(opened));
       out.u32(0);  // result
       return true;
     }
@@ -5300,7 +5406,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                               g_nodes[conn->node].socket.empty() && conforms(g_nodes[conn->node], gpu::kServiceClass);
       const bool gpu_call = (event_port || (gpu_client && conn->type == gpu::kBundleClient)) && !log_on(Log::kTrap);
       if (!event_port && !conn) {
-        out.ret = kIOReturnBadArgument;
+        out.ret = kind == Kobj::kIoConnect ? iokit_package::kNotAttached : kIOReturnBadArgument;
         return true;
       }
       bool async = rq.id == 2866;
@@ -5362,7 +5468,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
       }
-      const Connection cn = *conn;
+      const Connection& cn = *conn;
       const std::string& cls = g_nodes[cn.node].cls;
       // So are the display's calls of a swap and a method of IOSurface's that is not here,
       // which the compositor calls four times a frame: seven calls a frame, a hundred and
@@ -5427,7 +5533,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         std::vector<uint8_t> so;
         {
           std::lock_guard<std::mutex> hold(package_lock(rq.kobj_data));
-          Connection* live = g_conns.at(rq.kobj_data);
+          Connection* live = conn;
           if (!live || live->package_fd < 0) { out.ret = iokit_package::kNotAttached; return true; }
           bool broken = false;
           out.ret = iokit_package::exchange(live->package_fd, iokit_package::kMethod,
@@ -5471,14 +5577,29 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // 0 opens, 1 closes, 2 copies the latest event into the mapping (u32 size, the
         // event), none when the host's device motion is not on (a quarter of a second old).
         if (selector > 2) { out.ret = kIOReturnUnsupported; return true; }
+        std::lock_guard<std::mutex> lock(package_lock(rq.kobj_data));
         if (selector == 2 && cn.fast_path) {
-          shm::Hold hold(g_latest_motion->lock);
-          const uint64_t now = now_ns();
-          if (g_latest_motion->time_ns && now - g_latest_motion->time_ns < 250000000ull) {
-            memcpy(cn.fast_path + 1, &g_latest_motion->event, sizeof g_latest_motion->event);
-            __atomic_store_n(cn.fast_path, static_cast<uint32_t>(sizeof g_latest_motion->event), __ATOMIC_RELEASE);
-          } else {
-            __atomic_store_n(cn.fast_path, 0u, __ATOMIC_RELEASE);
+          HidDeviceMotionEvent event{};
+          uint32_t bytes = 0;
+          {
+            shm::Hold hold(g_latest_motion->lock);
+            const uint64_t now = now_ns();
+            if (g_latest_motion->time_ns && now - g_latest_motion->time_ns < 250000000ull) {
+              event = g_latest_motion->event;
+              bytes = sizeof event;
+            }
+          }
+          // Copy after dropping the shared sensor lock. A client can revoke
+          // its pages independently of the IOConnect unmap operation.
+          const auto dst = reinterpret_cast<uint64_t>(cn.fast_path);
+          if (bytes && !trap::copy_out(dst + sizeof(uint32_t), &event, bytes)) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+          std::atomic_thread_fence(std::memory_order_release);
+          if (idroid_guest_store32(cn.fast_path, bytes) < 0) {
+            out.ret = kIOReturnBadArgument;
+            return true;
           }
         }
       } else if (cls == "AppleM2ScalerCSCDriver" && !async) {
