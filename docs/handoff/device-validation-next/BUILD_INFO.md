@@ -105,3 +105,12 @@ SHA-256 = `511dedc7…`，与 `build/android/ikernel` 及 APK 内
 `close_unlisted` 日志），并成功复现后用 `adb install -r -d` 恢复正式 576。
 这些诊断包不在结果中，也不在本次上传材料中；正式 576 的 10 轮回归是在
 恢复 576 之后完成的。
+
+## 后续回退（14:49）
+
+用户报告 576 上 ChatGPT 打不开；复测在 576 上 `open -a ChatGPT` 后主进程
+434 持续运行但白屏约 40 秒。为恢复使用，已用同签名 `adb install -r -d`
+回退到已验证的 **575 `lab-codex-stable`** 并登录；数据 inode 1280068、
+`firstInstallTime` 保持，官方 1154 未动。575 上 `open -a ChatGPT` 15 秒内
+恢复原登录会话；575 当前 `ikernel.log` 的 guest fault/signal 11 均为 0。
+**当前设备状态：PadLab 575，官方 1154；候选 576 未标 stable。**

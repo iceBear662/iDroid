@@ -22,3 +22,6 @@ Notes:
 - `soak-5min.log` and `soak-android-5min.log` are one 5-minute light
   observation only (stopped at the user's request), not a substitute for
   2-hour soak.
+- `chatgpt-rollback-comparison.md` and `chatgpt-open-probe-575.log` are the
+  follow-up evidence after the user reported ChatGPT would not open on 576;
+  a same-data 575 rollback restored the UI within 15 seconds.

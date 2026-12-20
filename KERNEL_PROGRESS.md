@@ -239,3 +239,8 @@
   WidgetKit 控件或同条件 575 A/B。
 - 结果与脱敏日志：`docs/handoff/device-validation-next/`（SUMMARY、BUILD_INFO、
   REGRESSION、PERFORMANCE、KNOWN_ISSUES、logs）。**候选 576 未验收为 stable。**
+- 后续：用户反馈 ChatGPT 打不开；576 上 `open -a ChatGPT` 的主进程 434 在
+  40 秒内仍是白底加载页，回退 575 后 15 秒内恢复原登录会话，575 当前
+  `ikernel.log` 的 guest fault=0、signal 11=0。**ChatGPT 白屏已由 575/576
+  对照确认为 576 回归（具体提交未二分）**；当前已回退 575，数据 inode
+  1280068/官方 1154 保持。见同目录 KNOWN_ISSUES 第 2/4 节。

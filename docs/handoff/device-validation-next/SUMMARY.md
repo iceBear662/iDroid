@@ -11,6 +11,22 @@
 Helper 仍残留，并且本轮日志出现 33 次同一地址的 Codex (Aperitif) guest signal 11。
 两个问题都按停止条件保留原样，没有用杀进程或放宽断言掩盖。
 
+## 后续（14:46–14:49）：ChatGPT 白屏，已回退 575
+
+用户反馈 ChatGPT 打不开后，在 576 上重新测量：
+
+- `lsappinfo` 一开始没有 ChatGPT 主进程，只见 PPID=1 的 Helper 残留。
+- 14:47 执行 `open -a ChatGPT` 后，主进程 **434** 持续存在且为 front；
+  12 秒和约 40 秒后的截图都仍是白底 OpenAI 加载动画，未见主界面。
+- 为恢复使用，**回退安装 575**（`adb install -r -d`）并冷启动登录；数据
+  inode `1280068`、firstInstallTime、官方 1154 仍保持。14:49 在 575 上
+  `open -a ChatGPT`：2–3 秒出现主进程 **269**，15 秒内已显示原登录会话
+  的主界面；575 当前 `ikernel.log` 的 `guest fault` 与 `signal 11` 都为 0。
+
+因此 **ChatGPT 白屏是 576 相对 575 的行为回归**（同一数据、同一登录），
+不是数据损坏；具体内核提交尚未二分。当前设备已回到 575 供用户使用。
+对照文字记录见 `logs/chatgpt-rollback-comparison.md`。
+
 ## 已完成的验证
 
 - 源码：`codex/helper-exit` `1a2af2e08b6e991bcd9427df22d9661884cb8994`，
@@ -47,7 +63,7 @@ Helper 仍残留，并且本轮日志出现 33 次同一地址的 Codex (Aperiti
   Activity Monitor 还看到前一次会话留下的 Helper，累计 9 个孤儿。
 - **Helper signal 11（阻塞）**：当前 `ikernel.log` 中 33 次
   `Codex (Aperitif)` `signal 11 code 2 pc 0x1858de3e4 fault 0x410000030`。
-  未与 575 同条件日志比较，不能确认是否新回归。
+  后续用 575 做对照后（见上），ChatGPT 白屏已确认是 576 回归。
 
 测试收集完证据后，于 14:35:50–14:35:54 对上述 9 个旧 Helper 发送 TERM，全部退出
 （`logs/helper-cleanup.log`）。这是收尾清理，不表示问题已修复。
