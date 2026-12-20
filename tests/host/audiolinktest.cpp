@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -105,6 +106,39 @@ static void check_private_connection() {
   close(local);
   close_speaker(speaker);
   g_audio_socket = nullptr;
+
+  // The retired speaker left a stale pathname. The volume service must
+  // replace that node, but a live listener must survive the same probe.
+  g_volume_socket = path.c_str();
+  int volume = volume_open(true);
+  check(volume >= 0, "volume device");
+  const uint32_t level[2] = {0x4c564449, 0x3f000000};
+  check(write(volume, level, sizeof level) == sizeof level, "initial level");
+  int queued = 0;
+  do {
+    check(ioctl(volume, TIOCOUTQ, &queued) == 0, "volume queue");
+    if (queued) usleep(1000);
+  } while (queued);
+  int peer = socket(AF_UNIX, SOCK_STREAM, 0);
+  check(peer >= 0 && connect(peer, reinterpret_cast<sockaddr*>(&un), sizeof un) == 0, "volume reconnect");
+  uint32_t replay[2]{};
+  check(recv(peer, replay, sizeof replay, MSG_WAITALL) == sizeof replay && replay[1] == level[1],
+        "volume replay after reconnect");
+  close(peer);
+  close_speaker(volume);
+  check(unlink(path.c_str()) == 0, "remove retired volume socket");
+  int live = socket(AF_UNIX, SOCK_STREAM, 0);
+  check(live >= 0 && bind(live, reinterpret_cast<sockaddr*>(&un), sizeof un) == 0 &&
+        listen(live, 1) == 0, "independent listener");
+  struct stat before{}, after{};
+  check(lstat(path.c_str(), &before) == 0, "live listener inode");
+  volume = volume_open(true);
+  check(volume >= 0, "second volume device");
+  close_speaker(volume);
+  check(lstat(path.c_str(), &after) == 0 && before.st_dev == after.st_dev && before.st_ino == after.st_ino,
+        "live listener remains in place");
+  close(live);
+  g_volume_socket = nullptr;
   check(unlink(path.c_str()) == 0 && unlink((path + ".lock").c_str()) == 0 && rmdir(dir.c_str()) == 0, "cleanup");
 
   puts("private audio across TCP retries: ok");

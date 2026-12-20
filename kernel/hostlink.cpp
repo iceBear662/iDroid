@@ -44,7 +44,7 @@
 
 namespace idroid::hostlink {
 
-static pid_t g_audio_owner = 0;  // the process that opened the speaker (audiomxd)
+static std::atomic<pid_t> g_audio_owner{0};  // the process that opened the speaker (audiomxd)
 int g_port = kDefaultPort;
 const char* g_panel_socket = nullptr;
 const char* g_audio_socket = nullptr;
@@ -1119,7 +1119,7 @@ void* audio_main(void* arg) {
   pthread_setname_np(pthread_self(), "audio-link");
   setpriority(PRIO_PROCESS, 0, -8);
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
-  const int ls_unix = g_audio_socket ? listen_unix(g_audio_socket, "audio") : -1;
+  int ls_unix = g_audio_socket ? listen_unix(g_audio_socket, "audio") : -1;
   if (ls_unix >= 0) logf("ikernel: audio link on %s", g_audio_socket);
   // A previous speaker may still own the optional TCP port when its replacement opens.
   int ls_tcp = -1;
@@ -1176,7 +1176,20 @@ void* audio_main(void* arg) {
       if (errno == EINTR) continue;
       break;
     }
-    if (fds[3].revents & (POLLIN | POLLHUP | POLLERR)) {
+    if (fds[0].revents & POLLNVAL) break;
+    // A broken optional listener must not end the active audio stream.
+    for (int i = 1; i <= 2; ++i) {
+      if (!(fds[i].revents & (POLLHUP | POLLERR | POLLNVAL))) continue;
+      int& listener = i == 1 ? ls_unix : ls_tcp;
+      if (!(fds[i].revents & POLLNVAL)) close(listener);
+      listener = -1;
+      fds[i].revents = 0;
+      if (i == 2) retry_at = now_ms() + 500;
+    }
+    if (fds[3].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+      if (fds[3].revents & POLLNVAL) client = -1;
+      drop_client();
+    } else if (fds[3].revents & POLLIN) {
       // A client sends nothing: this is its end of the connection closing.
       uint8_t byte;
       ssize_t r = recv(client, &byte, 1, MSG_DONTWAIT);
@@ -1224,7 +1237,6 @@ void* audio_main(void* arg) {
 }  // namespace
 
 int audio_open(bool cloexec) {
-  g_audio_owner = getpid();  // the speaker's server: it, and no other, reports the volume
   // Records, so that a write is taken whole or not at all.
   int pair[2];
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
@@ -1242,6 +1254,7 @@ int audio_open(bool cloexec) {
     errno = e;
     return -1;
   }
+  g_audio_owner.store(getpid(), std::memory_order_release);
   return pair[1];
 }
 
@@ -1256,6 +1269,7 @@ bool g_volume_opening = false;  // the check and the bind are apart
 void volume_before_fork() { g_volume_fds_lock.lock(); }
 
 void volume_after_fork(bool child) {
+  if (child) g_volume_opening = false;
   if (child && g_volume_listener >= 0) {
     close(g_volume_listener);
     g_volume_listener = -1;
@@ -1268,42 +1282,52 @@ void* volume_main(void* arg) {
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   int ls = -1;
   if (g_volume_socket) {
-    ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (ls >= 0) {
+    {
       std::lock_guard<std::mutex> hold(g_volume_fds_lock);
-      g_volume_listener = ls;
+      ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+      if (ls >= 0) g_volume_listener = ls;
     }
     sockaddr_un sa{};
     sa.sun_family = AF_UNIX;
-    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", g_volume_socket);
+    const int path_len = snprintf(sa.sun_path, sizeof sa.sun_path, "%s", g_volume_socket);
     // A socket an earlier boot left is replaced only if nothing answers at it.
     auto bind_here = [&]() {
-      if (bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0) return listen(ls, 1) == 0;
-      if (errno != EADDRINUSE) return false;
+      if (path_len < 0 || static_cast<size_t>(path_len) >= sizeof sa.sun_path) {
+        errno = ENAMETOOLONG;
+        return false;
+      }
       // One process at a time: the check and the unlink would race otherwise.
       std::string lock_path = std::string(g_volume_socket) + ".lock";
       int lf = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-      if (lf >= 0) {
-        while (flock(lf, LOCK_EX) != 0 && errno == EINTR) {}
+      if (lf < 0) return false;
+      int rc;
+      do rc = flock(lf, LOCK_EX); while (rc < 0 && errno == EINTR);
+      if (rc < 0) {
+        const int saved = errno;
+        close(lf);
+        errno = saved;
+        return false;
       }
       bool taken = bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0;
       if (!taken && errno == EADDRINUSE) {
         struct stat st{};
         if (lstat(g_volume_socket, &st) == 0 && S_ISSOCK(st.st_mode)) {
-          int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-          bool alive = probe >= 0 && connect(probe, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0;
+          int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+          const bool stale = probe >= 0 &&
+              connect(probe, reinterpret_cast<sockaddr*>(&sa), sizeof sa) < 0 && errno == ECONNREFUSED;
           if (probe >= 0) close(probe);
-          if (!alive) {  // a leftover, not a listener that serves the app
-            unlink(g_volume_socket);
+          struct stat now{};
+          if (stale && lstat(g_volume_socket, &now) == 0 && now.st_dev == st.st_dev &&
+              now.st_ino == st.st_ino && unlink(g_volume_socket) == 0) {
             taken = bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == 0;
           }
         }
       }
       if (taken) taken = listen(ls, 1) == 0;  // under the lock: another process waits for it
-      if (lf >= 0) {
-        flock(lf, LOCK_UN);
-        close(lf);
-      }
+      const int saved = errno;
+      flock(lf, LOCK_UN);
+      close(lf);
+      errno = saved;
       return taken;
     };
     if (ls < 0 || !bind_here()) {
@@ -1362,18 +1386,34 @@ void* volume_main(void* arg) {
     queued = slot + 1;
     flush();
   };
+  uint64_t accept_after = 0;
   while (true) {
     polled_client = client;
-    pollfd fds[3] = {{in, POLLIN, 0}, {ls, POLLIN, 0},
+    const uint64_t now = accept_after ? now_ms() : 0;
+    const int wait = now < accept_after ? static_cast<int>(accept_after - now) : -1;
+    if (wait < 0) accept_after = 0;
+    pollfd fds[3] = {{in, POLLIN, 0}, {wait < 0 ? ls : -1, POLLIN, 0},
                      {client, static_cast<short>(POLLIN | POLLHUP | POLLERR | (queued ? POLLOUT : 0)), 0}};
-    if (poll(fds, 3, -1) < 0) {
+    if (poll(fds, 3, wait) < 0) {
       if (errno == EINTR) continue;
       break;
     }
     if (fds[0].revents & POLLNVAL) break;
+    if (fds[1].revents & (POLLNVAL | POLLHUP | POLLERR)) {
+      std::lock_guard<std::mutex> hold(g_volume_fds_lock);
+      if (g_volume_listener == ls) g_volume_listener = -1;
+      if (!(fds[1].revents & POLLNVAL)) close(ls);
+      ls = -1;
+      fds[1].revents = 0;
+    }
     if (ls >= 0 && (fds[1].revents & POLLIN)) {
-      int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
-      if (fd >= 0) {
+      int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+      if (fd < 0) {
+        // A full descriptor table leaves the listener continuously readable.
+        // Keep serving the current peer and the driver during backoff.
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
+          accept_after = now_ms() + 250;
+      } else {
         ucred peer{};
         socklen_t len = sizeof peer;
         // The app's user and no other: the socket is in the app's own directory.
@@ -1382,7 +1422,6 @@ void* volume_main(void* arg) {
         } else {
           disconnect();
           client = fd;
-          fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
           // What iOS has now: a link that comes back must not wait for a change. Marked as
           // the replay, for the app to drop it if the phone's volume is the newer one.
           if (have_last) {
@@ -1396,9 +1435,10 @@ void* volume_main(void* arg) {
       }
     }
     if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-      ssize_t n = read(in, record, sizeof record);
+      ssize_t n = recv(in, record, sizeof record, MSG_DONTWAIT);
       if (n == 0) break;  // the driver closed the device: nothing left to relay
-      if (n < 0 && errno != EAGAIN && errno != EINTR) break;
+      if (n < 0 && errno != EINTR &&
+          ((errno != EAGAIN && errno != EWOULDBLOCK) || (fds[0].revents & (POLLHUP | POLLERR)))) break;
       if (n == static_cast<ssize_t>(sizeof record)) {
         uint32_t magic;
         memcpy(&magic, record, 4);
@@ -1447,7 +1487,7 @@ void* volume_main(void* arg) {
 int volume_open(bool cloexec) {
   // The volume is the speaker's, and only the process that serves the speaker reports it: an
   // identity by what a process holds, not by a path a guest could put a file at.
-  if (g_audio_owner == 0 || getpid() != g_audio_owner) {
+  if (getpid() != g_audio_owner.load(std::memory_order_acquire)) {
     errno = EPERM;
     return -1;
   }
