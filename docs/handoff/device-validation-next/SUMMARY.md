@@ -49,6 +49,9 @@ Helper 仍残留，并且本轮日志出现 33 次同一地址的 Codex (Aperiti
   `Codex (Aperitif)` `signal 11 code 2 pc 0x1858de3e4 fault 0x410000030`。
   未与 575 同条件日志比较，不能确认是否新回归。
 
+测试收集完证据后，于 14:35:50–14:35:54 对上述 9 个旧 Helper 发送 TERM，全部退出
+（`logs/helper-cleanup.log`）。这是收尾清理，不表示问题已修复。
+
 ## 测试代码修正（不改内核）
 
 `codex/device-validation` 在 `1a2af2e0` 之上仅有两个**测试**提交：
