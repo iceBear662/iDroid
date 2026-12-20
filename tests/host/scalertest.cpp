@@ -516,6 +516,21 @@ int main() {
     }
   }
 
+  // Different plane offsets and padded strides in overlapping YUV views.
+  for (uint32_t fmt : {k420v, kX420}) {
+    auto p = yuv(14, 10, fmt);
+    auto dst = p;
+    dst.planes[1].offset += 128;
+    dst.alloc_size += 128;
+    std::vector<uint8_t> src(dst.alloc_size);
+    for (size_t i = 0; i < src.size(); ++i) src[i] = uint8_t(i * 37 + i / 64);
+    auto inplace = src, expected = src;
+    expect(scaler::copy(p, src.data(), {0, 0, 14, 10}, dst, expected.data(), {0, 0, 14, 10},
+                        scaler::kMirrorY) &&
+           scaler::copy(p, inplace.data(), {0, 0, 14, 10}, dst, inplace.data(), {0, 0, 14, 10},
+                        scaler::kMirrorY) && inplace == expected, "packed overlapping YUV snapshot");
+  }
+
   // Row-hoisted YUV->RGB conversion (both 1:1 unscaled and scaled) across an 8-bit 420v
   // horizontal/vertical gradient matches boundary clamping and alpha = 255.
   {

@@ -12,7 +12,9 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <vector>
 
 #include "log.h"
@@ -554,7 +556,7 @@ void enlarge_yuv8_rows(void* ctx, int first, int last) {
 // Same layout, no blending. Copy only visible bytes so that clipped rectangles
 // and row padding outside the layer survive. Handles overlapping rows in-place
 // when source and destination share the same plane base and stride.
-bool copy_exact_rows(const PlaneCopy& c, int rows, bool aliased) {
+bool copy_exact_rows(const PlaneCopy& c, int rows, bool aliased, bool check_only = false) {
   const Plane& src = c.s->pl[c.plane];
   const Plane& dst = c.d->pl[c.plane];
   const Walk& w = c.walk[c.plane];
@@ -570,6 +572,7 @@ bool copy_exact_rows(const PlaneCopy& c, int rows, bool aliased) {
   const size_t row_bytes = static_cast<size_t>(width) * static_cast<size_t>(src.bpe);
   if (aliased) {
     if (src.p != dst.p || src.stride != dst.stride) return false;
+    if (check_only) return true;
     const uint8_t* s0 = src.p + static_cast<uint64_t>(sy0) * src.stride + static_cast<uint64_t>(sx0) * src.bpe;
     const uint8_t* d0 = dst.p + static_cast<uint64_t>(c.y0) * dst.stride + static_cast<uint64_t>(c.x0) * dst.bpe;
     if (d0 == s0) return true;
@@ -672,9 +675,9 @@ void copy_rows(void* ctx, int first, int last) {
 
 }  // namespace
 
-void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const iosurface::Props& dp, uint8_t* dbase,
+bool copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const iosurface::Props& dp, uint8_t* dbase,
           Box to, uint32_t transform, bool over) {
-  std::vector<uint8_t> scratch;
+  std::unique_ptr<uint8_t[]> scratch;
   const uintptr_t sa = reinterpret_cast<uintptr_t>(sbase), da = reinterpret_cast<uintptr_t>(dbase);
   bool aliased = sbase == dbase ||
                  (sp.alloc_size && dp.alloc_size &&
@@ -682,10 +685,16 @@ void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const ios
                   sa < da + dp.alloc_size && da < sa + sp.alloc_size);
   Image s = image_of(sp, sbase);
   const Image d = image_of(dp, dbase);
-  const bool inplace_exact_ok =
-      !aliased || !s.yuv() ||
-      (sp.planes[0].offset + static_cast<uint64_t>(s.pl[0].h) * sp.planes[0].bytes_per_row <= sp.planes[1].offset ||
-       sp.planes[1].offset + static_cast<uint64_t>(s.pl[1].h) * sp.planes[1].bytes_per_row <= sp.planes[0].offset);
+  const bool same_format = sp.pixel_format == dp.pixel_format;
+  bool direct = same_format && (!over || d.yuv());
+  if (aliased && direct && s.yuv()) {
+    // rows_fit checked through the last visible byte, not the final padding.
+    auto end = [&](int i) {
+      const Plane& p = s.pl[i];
+      return sp.planes[i].offset + (p.h - 1) * p.stride + uint64_t(p.w) * p.bpe;
+    };
+    direct = end(0) <= sp.planes[1].offset || end(1) <= sp.planes[0].offset;
+  }
   const Csc k = csc_for(s, d);
   // The source point (in the source's luma or only plane's pixels) under the destination's
   // point (X, Y): its place in the destination rectangle (0..1 each way), the transform undone,
@@ -706,7 +715,10 @@ void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const ios
   src_at(0, 1, &bx, &by);
   ax -= ox, ay -= oy, bx -= ox, by -= oy;
 
-  for (int dpl = 0; dpl < (d.yuv() ? 2 : 1); ++dpl) {
+  PlaneCopy plans[2]{};
+  int heights[2]{};
+  const int count = d.yuv() ? 2 : 1;
+  for (int dpl = 0; dpl < count; ++dpl) {
     const Plane& out = d.pl[dpl];
     // The destination's luma pixels one texel of this plane stands for, each way.
     const double ex = double(d.w) / out.w, ey = double(d.h) / out.h;
@@ -731,23 +743,44 @@ void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const ios
       c.walk[spl] = {fixed(sx), fixed(sy), fixed(ex * ax * rx), fixed(ex * ay * ry), fixed(ey * bx * rx),
                      fixed(ey * by * ry)};
     }
-    Pool::Fn rows = copy_rows;
-    const bool same_format = sp.pixel_format == dp.pixel_format;
-    if (same_format && !c.over && (!aliased || inplace_exact_ok) &&
-        (s.f.kind == Kind::kRgb32 || s.f.kind == Kind::kYuv8 || s.f.kind == Kind::kYuv10) &&
-        copy_exact_rows(c, y1 - c.y0, aliased))
-      continue;
-    if (aliased) {
-      scratch.assign(sbase, sbase + sp.alloc_size);
-      s = image_of(sp, scratch.data());
-      aliased = false;
+    plans[dpl] = c;
+    heights[dpl] = y1 - c.y0;
+    if (aliased && direct) direct = copy_exact_rows(c, heights[dpl], true, true);
+  }
+  if (aliased && !direct) {
+    // Snapshot all source planes before writing any destination plane.
+    // Copy only visible rows, excluding allocation padding, extended pixels
+    // and gaps between planes. knows() limits both dimensions to 16384.
+    const int n = s.yuv() ? 2 : 1;
+    size_t bytes = 0;
+    for (int i = 0; i < n; ++i)
+      bytes += size_t(s.pl[i].w) * s.pl[i].h * s.pl[i].bpe;
+    scratch.reset(new (std::nothrow) uint8_t[bytes]);
+    if (!scratch) return false;
+    uint8_t* next = scratch.get();
+    for (int i = 0; i < n; ++i) {
+      Plane& p = s.pl[i];
+      const size_t row = size_t(p.w) * p.bpe;
+      for (int y = 0; y < p.h; ++y)
+        memcpy(next + y * row, p.p + y * p.stride, row);
+      p.p = next;
+      p.stride = row;
+      next += row * p.h;
     }
+    aliased = false;
+  }
+  for (int dpl = 0; dpl < count; ++dpl) {
+    if (!heights[dpl]) continue;
+    PlaneCopy& c = plans[dpl];
+    Pool::Fn rows = copy_rows;
+    if (same_format && !c.over && copy_exact_rows(c, heights[dpl], aliased)) continue;
     if (s.f.kind == Kind::kYuv8 && same_format) {
-      if (try_enlarge_yuv8(c, y1 - c.y0, transform & kTurn)) continue;
+      if (try_enlarge_yuv8(c, heights[dpl], transform & kTurn)) continue;
       rows = dpl ? copy_yuv8_rows<1> : copy_yuv8_rows<0>;
     }
-    Pool::run(y1 - c.y0, rows, &c);
+    Pool::run(heights[dpl], rows, &c);
   }
+  return true;
 }
 
 namespace {
@@ -828,7 +861,8 @@ int32_t transfer(const std::string& in) {
   const uint64_t t0 = log_on(Log::kMissing) ? now_us() : 0;
   iosurface::cpu_reads(s.id);
   iosurface::cpu_writes(d.id);
-  copy(s.p, s.base, from, d.p, d.base, to, transform);
+  if (!copy(s.p, s.base, from, d.p, d.base, to, transform))
+    return static_cast<int32_t>(0xe00002bd);  // kIOReturnNoMemory
   ILOG(kMissing, "scaler: %ux%u %s [%g %g %g %g] -> %ux%u %s [%u %u %u %u] transform %u: %llu us",
        unsigned(s.p.width), unsigned(s.p.height), code(s.p.pixel_format).s, from.x, from.y, from.w, from.h,
        unsigned(d.p.width), unsigned(d.p.height), code(d.p.pixel_format).s, to.x, to.y, to.w, to.h, transform,

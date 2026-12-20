@@ -981,6 +981,16 @@ int reclaim_update_accounting(uint64_t* bytes_reclaimed_out, uint64_t* timestamp
   return 0;
 }
 
+void inherit_remote_window(int task) {
+  // fork_guest held g_lock at the host fork. In the single-threaded
+  // child this bitmap reflects actual inherited mappings, not the
+  // parent's later allocations or its still-unrealized remote requests.
+  constexpr uint64_t lo = memobj::kRemoteLo, hi = memobj::kRemoteHi;
+  static_assert(!((lo - kGuestLo) % (64 * kPage)) && !((hi - lo) % (64 * kPage)));
+  if (any_used(lo, hi))
+    memobj::inherit_remote_pages(task, g_bits + (lo - kGuestLo) / (64 * kPage));
+}
+
 void before_fork() { g_lock.lock(); }
 
 void after_fork() { g_lock.unlock(); }

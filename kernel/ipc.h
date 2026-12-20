@@ -44,6 +44,8 @@ void notify_fileport_drop(int task);
 // switch to it in the new process, and its teardown when the process ends.
 // The guest pid of task t (-1: none).
 int32_t pid_of_task(int t);
+bool accepts_remote_map(int task);
+void finish_vm_inheritance();
 void set_task_comm(int task, const char* path_or_comm);
 int task_create_for_spawn(int32_t pid, int parent_task, bool inherit_vm = false);
 void become_task(int task);

@@ -62,6 +62,10 @@ int remap_remote(int target_task, uint64_t* addr, uint64_t size, uint64_t mask, 
 bool on_remote_fault(uint64_t addr);
 // Releases any pending cross-task mappings owned by a dying task.
 void task_gone(int task);
+inline constexpr uint64_t kRemoteLo = 0x410000000ull;
+inline constexpr uint64_t kRemoteHi = 0x4f0000000ull;
+// Called once in the single-threaded fork child, before accepting remote maps.
+void inherit_remote_pages(int task, const uint64_t* bits);
 // Pair around actual deallocation, never around MAP_FIXED replacement.
 uint64_t remote_release_token(uint64_t addr, uint64_t len);
 void remote_released(uint64_t addr, uint64_t len, uint64_t token);

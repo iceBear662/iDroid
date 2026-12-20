@@ -37,8 +37,9 @@ bool knows(const iosurface::Props& p);
 // laid out as `d`, at `dp`, as the scaler does (`transform`: the bits above). Both surfaces
 // are ones it knows, and the rectangles lie in their surfaces. `over` (an RGB destination): the
 // copy is laid over what the destination holds, by its premultiplied alpha, as a display
-// blends a layer over the ones below it.
-void copy(const iosurface::Props& s, const uint8_t* sp, Rect from, const iosurface::Props& d, uint8_t* dp, Box to,
+// blends a layer over the ones below it. Returns false before writing if an
+// overlapping transform cannot allocate its source snapshot.
+bool copy(const iosurface::Props& s, const uint8_t* sp, Rect from, const iosurface::Props& d, uint8_t* dp, Box to,
           uint32_t transform, bool over = false);
 
 }  // namespace idroid::scaler

@@ -227,6 +227,7 @@ struct ExcAction {
 
 struct Task {
   bool used;
+  bool inheriting_vm;  // child has not published its inherited address reservations yet
   int32_t pid;
   uint32_t task_port;           // port id of its task port
   uint32_t task_name_port;      // port id of its restricted task_name port
@@ -2355,6 +2356,7 @@ int task_create_for_spawn(int32_t pid, int parent, bool inherit_vm) {
     }
   }
   if (inherit_vm) {
+    g->tasks[t].inheriting_vm = true;
     g->tasks[t].reclaim_addr = g->tasks[parent].reclaim_addr;
     g->tasks[t].reclaim_size = g->tasks[parent].reclaim_size;
   }
@@ -2490,6 +2492,16 @@ bool port_space_basic_info(int t, uint32_t& table_size, uint32_t& inuse) {
   table_size = tk.name_hi > 64 ? tk.name_hi : 64;
   inuse = count;
   return true;
+}
+
+bool accepts_remote_map(int t) {
+  IpcHold h;
+  return t >= 0 && t < kMaxTasks && g->tasks[t].used && !g->tasks[t].inheriting_vm;
+}
+
+void finish_vm_inheritance() {
+  IpcHold h;
+  if (g_task >= 0 && g_task < kMaxTasks) g->tasks[g_task].inheriting_vm = false;
 }
 
 int32_t pid_of_task(int t) {

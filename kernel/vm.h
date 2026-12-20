@@ -56,6 +56,7 @@ void reserve_all();
 
 // Drops every guest mapping and starts over (exec).
 void reset();
+void inherit_remote_window(int task);
 void before_fork();
 void after_fork();
 

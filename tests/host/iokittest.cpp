@@ -366,7 +366,7 @@ namespace scaler {
 static int transfers;
 int32_t method(uint32_t, const std::string&) { ++transfers; return 0; }
 bool knows(const iosurface::Props&) { return false; }
-void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&, uint8_t*, Box, uint32_t, bool) {}
+bool copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&, uint8_t*, Box, uint32_t, bool) { return true; }
 }  // namespace scaler
 
 namespace ipc {

@@ -60,8 +60,6 @@ constexpr int32_t kDeadCollectStep = 64;
 constexpr int64_t kDeadBytesCollectStep = 32ll << 20;
 constexpr uint64_t kSizeSeqStep = uint64_t{1} << 32;
 constexpr int kRemoteMaps = 512;
-constexpr uint64_t kRemoteLo = 0x410000000ull;  // inside unused [kDefaultRangeEnd, kHeapRangeLo) gap
-constexpr uint64_t kRemoteHi = 0x4f0000000ull;
 constexpr uint64_t kCowMinSize = 64 * 1024;  // minimum size for zero-copy CoW snapshots
 constexpr uint64_t kHostPage = 4096;
 
@@ -2728,6 +2726,16 @@ static uint64_t reserve_remote(int task, uint64_t fixed, uint64_t len, uint64_t 
   return 0;
 }
 
+void inherit_remote_pages(int task, const uint64_t* bits) {
+  if (!g || task < 0 || task >= ipc::kMaxTasks) return;
+  shm::Hold guard(g->window_lock);
+  auto*& w = g->windows[task];
+  if (!w) w = shm::make<RemoteWindow>();
+  memcpy(w->bits, bits, sizeof w->bits);
+  w->cursor = kRemoteLo;
+  g->published[task].fetch_add(1, std::memory_order_release);
+}
+
 uint64_t remote_release_token(uint64_t addr, uint64_t len) {
   if (!g || addr >= kRemoteHi || (addr < kRemoteLo && len <= kRemoteLo - addr)) return 0;
   const int task = ipc::current_task();
@@ -2780,7 +2788,7 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
   ensure_table();
   if (!addr_io || target_task < 0 || target_task >= ipc::kMaxTasks) return 4;
   const auto epoch = g->epoch[target_task].load(std::memory_order_acquire);
-  if (ipc::pid_of_task(target_task) < 0) return 4;
+  if (!ipc::accepts_remote_map(target_task)) return 4;
   EntrySnapshot e{};
   int file_id = 0;
   uint64_t backing_size = 0;

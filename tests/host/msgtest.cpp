@@ -1775,6 +1775,18 @@ int main(int argc, char** argv) {
 
   // A watcher wins the race with failed-spawn cleanup. The parent then
   // attempts to tear down the same slot after another child has taken it.
+  {
+    const int parent = ipc::current_task();
+    const int child = ipc::task_create_for_spawn(101, parent, true);
+    check(child >= 0 && !ipc::accepts_remote_map(child), "fork blocks premature remote mappings");
+    if (child >= 0) {
+      ipc::become_task(child);
+      ipc::finish_vm_inheritance();
+      check(ipc::accepts_remote_map(child), "fork opens remote mappings after importing reservations");
+      ipc::become_task(parent);
+      ipc::task_destroy(child, 101);
+    }
+  }
   int first = ipc::task_create_for_spawn(101, ipc::current_task());
   check(first >= 0, "allocate first task");
   if (first >= 0) {

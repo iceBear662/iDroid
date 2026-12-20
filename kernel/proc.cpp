@@ -2840,6 +2840,8 @@ trap::Sys fork() {
   g_self = pslot;
   claim_reservation_or_exit(pslot, pid);
   ipc::become_task(slot);
+  vm::inherit_remote_window(slot);
+  ipc::finish_vm_inheritance();
   threads::reset_after_fork();
   g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
   kevent::reset_after_fork();

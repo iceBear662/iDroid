@@ -2603,8 +2603,8 @@ class Composer {
         // The bottom layer lies on black (the target is one of a swap some frames back: what
         // it showed there is gone); those above it over what is below.
         if (first) black_around(t, to);
-        scaler::copy(lp, static_cast<const uint8_t*>(base), from, t.p, t.base, to, 0, !first);
-        first = false;
+        if (scaler::copy(lp, static_cast<const uint8_t*>(base), from, t.p, t.base, to, 0, !first))
+          first = false;
       }
       iosurface::unhold(l.surface);
     }

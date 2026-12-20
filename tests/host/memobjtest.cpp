@@ -90,6 +90,7 @@ static uint64_t g_port_entry[kTestPorts];
 static std::atomic<uint32_t> g_next_port{1};
 
 int current_task() { return g_self_task.load(std::memory_order_relaxed); }
+bool accepts_remote_map(int task) { return task > 0; }
 int32_t pid_of_task(int task) { return task > 0 ? static_cast<int32_t>(getpid()) : -1; }
 
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
@@ -567,6 +568,12 @@ int main() {
       return kr;
     };
     check(reserve(1) == 0 && reserve(1) == 3, "pending remote reservation is exclusive");
+    std::vector<uint64_t> inherited((memobj::kRemoteHi - memobj::kRemoteLo) / vm::kPage / 64);
+    const auto page_index = (at - memobj::kRemoteLo) / vm::kPage;
+    inherited[page_index / 64] = 1ull << (page_index % 64);
+    memobj::inherit_remote_pages(2, inherited.data());
+    check(reserve(2) == 3, "fork protects inherited remote pages");
+    memobj::task_gone(2);
     check(reserve(2) == 0, "independent target window");
     memobj::task_gone(2);
     check(memobj::on_remote_fault(at) && reserve(1) == 3, "realized mapping remains reserved");
