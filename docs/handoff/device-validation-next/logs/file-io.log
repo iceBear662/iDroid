@@ -1,0 +1,13 @@
+PASS write_16MiB_fsync seconds=0.0117 bytes=16777216
+PASS read_verify_16MiB seconds=0.0144 sha256=341aacac661ccb21
+PASS copy_16MiB seconds=0.0089 /var/folders/vb/00_0800100100000000005040000gn/T/idvnext-io-2n9xrb4y/copy.bin
+PASS copy_verify seconds=0.0123 same=True
+PASS zip_create seconds=0.0076 compressed=11388
+PASS zip_extract seconds=0.0136 files=64
+PASS zip_verify seconds=0.0042 count=64
+PASS sqlite_write_5000 seconds=0.0099 rows=5000
+PASS sqlite_reopen_read seconds=0.0009 count=5000 check=ok
+PASS create_500_files seconds=0.0197 files=500
+PASS stat_5000 seconds=0.0804 n=5000
+IO_SMOKE_DONE
+RC=0

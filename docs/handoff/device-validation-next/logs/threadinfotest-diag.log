@@ -1,0 +1,202 @@
+DIAG id=2865 cap=0 sizes=0,0 direct=0 cmp=0 ret=-1515870811
+FAIL IOConnect reply and trailer
+ok   guest pressure reading
+ok   self memory budget
+ok   self fallback count
+ok   TASK_VM_INFO reply
+ok   task memory budget
+ok   task fallback count
+ok   guest pressure reading
+ok   self memory budget
+ok   self fallback count
+ok   TASK_VM_INFO reply
+ok   task memory budget
+ok   task fallback count
+ok   guest pressure reading
+ok   self memory budget
+ok   self fallback count
+ok   TASK_VM_INFO reply
+ok   task memory budget
+ok   task fallback count
+ok   guest pressure reading
+ok   self memory budget
+ok   self fallback count
+ok   TASK_VM_INFO reply
+ok   task memory budget
+ok   task fallback count
+ok   guest pressure reading
+ok   self memory budget
+ok   self fallback count
+ok   TASK_VM_INFO reply
+ok   task memory budget
+ok   task fallback count
+ok   guest pressure reading
+ok   self memory budget
+ok   self fallback count
+ok   TASK_VM_INFO reply
+ok   task memory budget
+ok   task fallback count
+ok   self basic reply parsed
+ok   self basic reply id
+ok   self basic KERN_SUCCESS count 10
+ok   self basic user_time range
+ok   self basic system_time range
+ok   self basic policy=TIMESHARE state=RUNNING susp=0
+ok   self basic oversized count parsed
+ok   self basic oversized count clamped to 10
+ok   self basic CPU time monotonic
+ok   self identifier parsed
+ok   self identifier KERN_SUCCESS count 6
+ok   self identifier thread_id == host tid
+ok   self identifier thread_handle == tsd
+ok   self identifier oversized parsed
+ok   self identifier oversized count preserved (matches XNU)
+ok   self extended parsed
+ok   self extended KERN_SUCCESS count 28
+ok   self extended CPU time in nanoseconds >= basic
+ok   self extended policy/state/pri
+ok   self extended name
+ok   peer thread created
+ok   peer basic parsed
+ok   peer basic KERN_SUCCESS count 10
+ok   peer basic CPU time range
+ok   peer basic running/waiting
+ok   timeshare requires a live local send right
+ok   peer timeshare defaults
+ok   timeshare short count rejected
+ok   peer identifier parsed
+ok   peer identifier KERN_SUCCESS count 6
+ok   peer identifier matches tid/tsd
+ok   peer extended parsed
+ok   peer extended KERN_SUCCESS count 28
+ok   peer extended CPU time in nanoseconds >= basic
+ok   peer extended name
+ok   live peer stat EMFILE returns KERN_FAILURE
+ok   peer suspended parsed
+ok   peer suspended state=STOPPED susp=1
+ok   task_threads complex reply parsed
+ok   task_threads descriptor is OOL ports, MOVE_SEND
+ok   task_threads lists exactly the self and peer thread ports
+     task_threads count 2 names 0x5003 0x5103
+ok   task_threads of another task is KERN_INVALID_ARGUMENT
+ok   task_threads on a non-task port is KERN_INVALID_ARGUMENT
+ok   live_threads keeps a thread's existing port key
+ok   live_threads derives and caches a key for a thread without one
+ok   task_threads after the peer dropped its right parsed
+ok   task_threads gives the dropped-right peer a different name
+ok   thread_info resolves the returned name of a dropped-right thread
+ok   thread_info still rejects an unrelated name
+ok   thread_terminate takes the thread whose port a stale own name now names, by its key
+ok   a second thread_terminate is KERN_TERMINATED
+ok   thread_terminate refuses a pthread's thread with KERN_DENIED and marks nothing
+ok   thread_terminate of a name that is no thread is KERN_INVALID_ARGUMENT
+ok   retired peer reply parsed
+ok   retired peer returns KERN_INVALID_ARGUMENT
+ok   retired peer timeshare rejected
+ok   mach_port_destroy forwards task, name, and pid and returns 36-byte reply
+ok   mach_port_destroy propagates KERN_INVALID_NAME
+ok   mach_port_destroy rejects complex request with MIG_BAD_ARGUMENTS
+ok   mach_port_destroy rejects truncated request with MIG_BAD_ARGUMENTS
+ok   mach_port_destroy rejects oversized request with MIG_BAD_ARGUMENTS
+ok   mach_port_destroy rejects non-task kobject with KERN_INVALID_TASK
+ok   mach_port_destroy rejects task_name port via MIG kobject filter
+ok   mach_port_destroy rejects task_info port via MIG kobject filter
+ok   task_swap_exception_ports served
+ok   task_swap_exception_ports returns 32 descriptors, PID, and SameCount arrays
+ok   thread_get_exception_ports served
+ok   thread_get_exception_ports forwards rq.remote and returns 424-byte empty reply
+ok   host_swap_exception_ports forwards kHost when euid==0
+ok   host_swap_exception_ports forwards kHostPriv when euid==0
+ok   unprivileged host_get_exception_ports served
+ok   unprivileged host_get_exception_ports returns KERN_INVALID_ARGUMENT
+ok   unprivileged host_set_exception_ports served
+ok   unprivileged host_set_exception_ports returns KERN_INVALID_ARGUMENT
+ok   unprivileged host_swap_exception_ports served
+ok   unprivileged host_swap_exception_ports returns KERN_INVALID_ARGUMENT
+ok   unprivileged host_get_exception_ports served
+ok   unprivileged host_get_exception_ports returns KERN_INVALID_ARGUMENT
+ok   unprivileged host_set_exception_ports served
+ok   unprivileged host_set_exception_ports returns KERN_INVALID_ARGUMENT
+ok   unprivileged host_swap_exception_ports served
+ok   unprivileged host_swap_exception_ports returns KERN_INVALID_ARGUMENT
+ok   task_set_exception_ports rejects kHost
+ok   task_set_exception_ports on kHost returns KERN_INVALID_TASK
+ok   thread_swap_exception_ports rejects kTask
+ok   thread_swap_exception_ports on kTask returns KERN_INVALID_ARGUMENT
+ok   task_swap_exception_ports rejects non-complex request
+ok   task_swap_exception_ports non-complex request returns MIG_BAD_ARGUMENTS
+ok   malformed extra-descriptor request parses
+ok   extra-descriptor exception set/swap request returns MIG_BAD_ARGUMENTS without IPC call
+ok   malformed extra-descriptor request parses
+ok   extra-descriptor exception set/swap request returns MIG_BAD_ARGUMENTS without IPC call
+ok   mach_port_set_attributes forwards name, flavor, count, and info
+ok   mach_port_set_attributes propagates KERN_INVALID_VALUE
+ok   mach_port_set_attributes rejects truncated payload with MIG_BAD_ARGUMENTS
+ok   mach_port_set_attributes rejects remote task with KERN_INVALID_ARGUMENT
+ok   mach_port_set_attributes rejects non-task kobject with KERN_INVALID_TASK
+ok   mach_port_extract_right forwards another task's slot, pid, name and disposition
+ok   mach_port_extract_right propagates KERN_INVALID_TASK
+ok   mach_port_extract_right on this task's port is checked, then hands the right back by its own name
+ok   mach_port_extract_right on this task's port propagates the check's error
+ok   mach_port_extract_right on a thread port is KERN_INVALID_TASK
+ok   basic short count rejected
+ok   identifier short count rejected
+ok   extended short count rejected
+ok   unknown flavor rejected
+ok   non-thread kobject rejected
+ok   unknown port rejected
+ok   truncated request rejected
+ok   THREAD_IDENTIFIER_INFO with dispatchqueue_offset succeeds
+ok   THREAD_IDENTIFIER_INFO populates dispatch_qaddr = tsd + dispatchqueue_offset
+ok   THREAD_IDENTIFIER_INFO after guest_signals_on_exec succeeds
+ok   guest_signals_on_exec resets dispatchqueue_offset to 0
+ok   POLICY_RR_INFO short buffer returns KERN_INVALID_ARGUMENT
+ok   POLICY_RR_INFO on timeshare thread returns KERN_INVALID_POLICY
+ok   POLICY_FIFO_INFO short buffer returns KERN_INVALID_ARGUMENT
+ok   POLICY_FIFO_INFO on timeshare thread returns KERN_INVALID_POLICY
+ok   ARM_EXCEPTION_STATE64 answers 4 zero words
+ok   TASK_KERNELMEMORY_INFO (7) rejects short 7-word buffer
+ok   TASK_KERNELMEMORY_INFO (7) returns 8 words
+ok   obsolete TASK_SCHED_INFO (14) returns KERN_INVALID_ARGUMENT
+ok   TASK_EXTMOD_INFO (19) rejects short 15-word buffer
+ok   TASK_EXTMOD_INFO (19) returns 16 words
+ok   obsolete TASK_TRACE_MEMORY_INFO (24) returns KERN_NOT_SUPPORTED
+ok   TASK_FLAGS_INFO (28) returns TF_LP64 | TF_64B_DATA
+ok   reserve guest page pair for mach_vm_read_overwrite and TSD tests
+ok   mach_vm_read_overwrite copies bytes into guest buffer
+ok   vm_read_overwrite stages overlapping same-task range without aliasing
+ok   mach_vm_read_overwrite across unmapped boundary returns KERN_INVALID_ADDRESS
+ok   failed partial mach_vm_read_overwrite leaves destination sentinel untouched
+ok   try_heal_zero_x18_tsd_fault heals verified rewritten TPIDRRO_EL0 sequence
+ok   try_heal_zero_x18_tsd_fault rejects unrelated null store when x18 is cleared
+ok   mach_vm_remap_new self request served
+ok   mach_vm_remap_new self forwards prot_inout=true and returns 52-byte reply
+ok   vm_remap_new remote request with kTaskInfo read src served
+ok   vm_remap_new forwards remote task and returns updated target address
+ok   remap_new rejects kTaskInfo src for shared RW
+ok   remap_new rejects kTaskInfo src for shared RW
+ok   remap_new rejects null src port
+ok   remap_new rejects null src port
+ok   remap_new rejects foreign src task port
+ok   remap_new rejects foreign src task port
+ok   remap_new rejects stale target kobj_pid
+ok   remap_new rejects stale target kobj_pid
+ok   remap_new rejects non-task target kobject
+ok   remap_new rejects non-task target kobject
+ok   remap_new rejects W^X max_prot with KERN_PROTECTION_FAILURE
+ok   remap_new rejects W^X max_prot with KERN_PROTECTION_FAILURE
+ok   remap_new rejects cur > max
+ok   remap_new rejects cur > max
+ok   remap_new rejects invalid prot bits
+ok   remap_new rejects invalid prot bits
+ok   remap_new rejects invalid inherit
+ok   remap_new rejects invalid inherit
+ok   remap_new rejects disallowed VM_FLAGS_ALIAS_MASK flag
+ok   remap_new rejects disallowed VM_FLAGS_ALIAS_MASK flag
+ok   remap_new rejects non-complex request
+ok   remap_new rejects non-complex request
+ok   remap_new rejects extra OOL descriptor (dcnt=2, 116 bytes)
+ok   remap_new rejects extra OOL descriptor (dcnt=2, 116 bytes)
+ok   legacy-sized mach_vm_remap_new parses
+ok   mach_vm_remap_new rejects 92-byte legacy layout with MIG_BAD_ARGUMENTS
+FAILED

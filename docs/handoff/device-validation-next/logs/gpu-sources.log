@@ -1,0 +1,5 @@
+reims-vgpu: matches gpu/patches/reims-vgpu
+metal2vulkan: matches gpu/patches/metal2vulkan
+libadrenotools: at its commit
+mesa: matches gpu/patches/mesa
+panvk: at its commit

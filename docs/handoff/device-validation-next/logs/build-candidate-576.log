@@ -1,0 +1,27 @@
+警告: 未知的枚举常量 AnnotationRetention.BINARY
+  原因: 找不到kotlin.annotation.AnnotationRetention的类文件
+警告: 未知的枚举常量 AnnotationTarget.ANNOTATION_CLASS
+  原因: 找不到kotlin.annotation.AnnotationTarget的类文件
+警告: 未知的枚举常量 AnnotationTarget.CLASS
+警告: 未知的枚举常量 AnnotationTarget.FUNCTION
+警告: 未知的枚举常量 AnnotationTarget.PROPERTY_GETTER
+警告: 未知的枚举常量 AnnotationTarget.PROPERTY_SETTER
+警告: 未知的枚举常量 AnnotationTarget.CONSTRUCTOR
+警告: 未知的枚举常量 AnnotationTarget.FIELD
+警告: 未知的枚举常量 AnnotationTarget.FILE
+警告: 未知的枚举常量 AnnotationRetention.BINARY
+警告: 未知的枚举常量 AnnotationTarget.ANNOTATION_CLASS
+警告: 未知的枚举常量 AnnotationTarget.CLASS
+警告: 未知的枚举常量 AnnotationTarget.FUNCTION
+警告: 未知的枚举常量 AnnotationTarget.PROPERTY_GETTER
+警告: 未知的枚举常量 AnnotationTarget.PROPERTY_SETTER
+警告: 未知的枚举常量 AnnotationTarget.CONSTRUCTOR
+警告: 未知的枚举常量 AnnotationTarget.FIELD
+警告: 未知的枚举常量 AnnotationTarget.FILE
+注: 某些输入文件使用或覆盖了已过时的 API。
+注: 有关详细信息, 请使用 -Xlint:deprecation 重新编译。
+18 个警告
+-rw-r--r--@ 1 wjh  staff  30140038 Dec 20 14:00 build/apk/idroid.apk
+build-apk.sh: version lab-codex-helper-exit (576)
+CANDIDATE <validation-work>/work/codex-helper-exit-2026-12-20/PadLab-codex-helper-exit-576-signed.apk
+SHA256 ab6c16cb798886348591c3c4d0a72c30623b03b96f6679347c1fb7e6a7481a27

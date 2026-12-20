@@ -212,3 +212,30 @@
 - FS7 Host 复跑保留 host.log 原始 6 个 DNS 子测试失败。仅当建立参照链接收到 AccessDeniedException 时，DNS 测试保留打开通道防止旧 inode 重用，比对非空 fileKey，其他环境仍走 Files.isSameFile。新增相同内容替换的阴性对照，12/12 通过。此项只验证 DNS 发布，不计入内核硬链接验收。
 
 - FS8 实机入口与复跑结果。原生 pathtest 和 workqtest 可先做 Android ARM64 API 33+ 独立测试。脚本 sh -n 通过，模拟 ADB 验证成功、失败退出码、非法路径和清理，未连接设备。实际构建含 51 个内核源单元，静态 ELF 的 SHA256 为 7f3ab5461b778956465a5beb5ea50f68800c4b63dfd24e3052474ae5ee344308。未签名、打包 APK 或部署。交接目录 continuation/fs-review/ 下保留 FS-device.tar.gz、final/ikernel 和日志。8/8 源码专项、49/49 脚本通过，host-after.log 74 个方法 73 通过，仅 Linux pidfd 跳过。Go 在 umask 022 下 120 通过、6 失败、1 跳过，剩余权限 4 项、硬链接 1 项、hdiutil 1 项；gpu-perf 11/12，000 读取仍失败。当前旧客体 10 轮 70/80，失败仍集中于 spawn_inheritance。实机需复跑 fs_semantics 和 80 项次，不可将本机源码验证视为实机通过。
+
+### 2026-12-20 PadLab 576 实机验证（codex/helper-exit 1a2af2e0 / tree ebd1a7a3）
+
+- 已从同一棵树构建并安装候选 576 `lab-codex-helper-exit`（SHA-256
+  `ab6c16cb798886348591c3c4d0a72c30623b03b96f6679347c1fb7e6a7481a27`），
+  数据 inode `1280068`/firstInstallTime 保持，官方 1154 未动。运行中
+  ikernel hash = `511dedc7…`（与 build/android/ikernel 和 APK 内文件相同）。
+- host 全套先因 `threadinfotest` 仍旧期望「任何容量都返回 64」失败；按 P0-3a
+  新语义（<36→0；36–63→36 + KERN_RESOURCE_SHORTAGE；≥64→64）修正测试后通过
+  （64 s，rc=0）。`workqtest`、`pathtest` 经同树 `FS-device` 原生入口通过；
+  `fs_semantics` 的文件权限和 umask 检查通过，只有已知普通硬链接 EACCES 失败。
+- `runtime_regression --rounds 10` **80/80 通过，Failures: []**。第一次 1 轮
+  `spawn_inheritance` 失败是测试只 select 一次、fd 50 先 EOF 后提前返回；
+  临时内核日志确认高号 fd 已关闭；修正等待逻辑后 10 轮全部通过。**高编号 fd
+  继承未再观察到泄漏**。两处均只改测试（codex/device-validation 的
+  d5a11172、39d41d2f），未改内核逻辑。
+- **未通过项**：ChatGPT 正常退出 20 秒后仍有 3 Aperitif + 1 Renderer（PPID 1；
+  先一次会话的 5 个也仍在，Activity Monitor 累计 9 个）；575 已有此问题，未修。
+  当前 ikernel.log 还有 33 次同 PC `0x1858de3e4`、fault `0x410000030` 的
+  Codex (Aperitif) guest signal 11；无 575 同条件日志，是否新回归未判定。
+- Siri 120 s 内 runs=0/not running，无重启；chronod running/runs=1、桌面
+  WidgetKit 显示正常；Safari 渲染/滚动通过，gpu-host 无 device lost/no room；
+  fsync/复制/zip/SQLite/文件创建冒烟通过。未登录 ChatGPT，未测长对话/流式；
+  按用户要求仅做 5 分钟轻量观测；未做 2 h 长稳、sleep/wake、内存压力、
+  WidgetKit 控件或同条件 575 A/B。
+- 结果与脱敏日志：`docs/handoff/device-validation-next/`（SUMMARY、BUILD_INFO、
+  REGRESSION、PERFORMANCE、KNOWN_ISSUES、logs）。**候选 576 未验收为 stable。**

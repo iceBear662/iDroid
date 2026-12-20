@@ -1,0 +1,34 @@
+RUN1
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]
+RUN2
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, False, False, False, False, False]
+Traceback (most recent call last):
+  File "/Users/darwin/Documents/iDroid-Handoff/device-validation-next/tests/guest/spawn_inheritance.py", line 39, in <module>
+    assert eof == [True]*4 + [False]*2
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError
+FAIL2
+RUN3
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, False, False, False, False, False]
+Traceback (most recent call last):
+  File "/Users/darwin/Documents/iDroid-Handoff/device-validation-next/tests/guest/spawn_inheritance.py", line 39, in <module>
+    assert eof == [True]*4 + [False]*2
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError
+FAIL3
+RUN4
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, False, False, False, False, False]
+Traceback (most recent call last):
+  File "/Users/darwin/Documents/iDroid-Handoff/device-validation-next/tests/guest/spawn_inheritance.py", line 39, in <module>
+    assert eof == [True]*4 + [False]*2
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError
+FAIL4
+RUN5
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, False, False, False, False, False]
+Traceback (most recent call last):
+  File "/Users/darwin/Documents/iDroid-Handoff/device-validation-next/tests/guest/spawn_inheritance.py", line 39, in <module>
+    assert eof == [True]*4 + [False]*2
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError
+FAIL5

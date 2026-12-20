@@ -1,0 +1,116 @@
+pathtest: 1 file pushed, 0 skipped. 264.7 MB/s (4578688 bytes in 0.016s)
+workqtest: 1 file pushed, 0 skipped. 116.4 MB/s (7393240 bytes in 0.061s)
+2 files pushed, 0 skipped. 86.7 MB/s (11971928 bytes in 0.132s)
+Running pathtest
+ok /dir/sub/../file
+ok /.nofollow/dir/file
+ok /.nofollow//dir/file
+ok /.nofollow/link/file
+ok /.nofollow/link
+ok /.nofollow/link
+ok /.nofollow-other
+ok /dir/../dir
+ok /dir/sub/../../dir
+ok /..
+ok /.
+ok /dir/file/..
+ok /dir/file/.
+ok /dir/file/.
+ok /missing/../dir
+ok /link/../dir/file
+ok sub/../file
+ok ..
+ok /.nofollow/dir/file
+ok /link
+ok /.nofollow/link
+ok /.nofollow/link
+ok /.nofollow/link/file
+ok /.nofollow/link/../dir
+ok /.nofollow/dir/../dir/file
+ok /.nofollow/missing
+ok /link/file
+ok /link/file
+ok /link/file
+ok /link
+ok /dir/sub/../file
+ok /.nofollow
+ok /.nofollow/
+ok /usr/lib/link
+ok /usr/lib/link
+ok resolve_stat metadata reuse
+ok /usr/local/link
+ok /usr/local/link
+ok concurrent path cache collision stress
+ok /private/var/jb link_fallback
+ok path::strip_root root-boundary check
+pathtest: all ok
+Running workqtest
+ikernel: cpu_topo: 8 CPUs (2 P, 6 E)
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+ikernel: workqueue: thread failed
+workqueue: parent and child both received their manager event
+Both native tests passed

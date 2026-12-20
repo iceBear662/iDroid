@@ -1,0 +1,122 @@
+START 2026-12-20 14:29:34
+14:29:34 procs=258
+aperitif=7
+load=sysctl: couldn't find format of oid 'vm.loadavg': No such file or directory
+Pages free:                                    14616.
+Pages active:                                 127850.
+Pages inactive:                               120401.
+Pages speculative:                                 0.
+Pages wired down:                             135647.
+Pages occupied by compressor:                      0.
+Pageouts:                                          0.
+Swapouts:                                          0.
+14:30:04 procs=258
+aperitif=7
+load=sysctl: couldn't find format of oid 'vm.loadavg': No such file or directory
+Pages free:                                    14266.
+Pages active:                                 144659.
+Pages inactive:                               106017.
+Pages speculative:                                 0.
+Pages wired down:                             135624.
+Pages occupied by compressor:                      0.
+Pageouts:                                          0.
+Swapouts:                                          0.
+14:30:34 procs=258
+aperitif=7
+load=sysctl: couldn't find format of oid 'vm.loadavg': No such file or directory
+Pages free:                                    38671.
+Pages active:                                 120019.
+Pages inactive:                               103401.
+Pages speculative:                                 0.
+Pages wired down:                             135662.
+Pages occupied by compressor:                      0.
+Pageouts:                                          0.
+Swapouts:                                          0.
+14:31:04 procs=258
+aperitif=7
+load=sysctl: couldn't find format of oid 'vm.loadavg': No such file or directory
+Pages free:                                    36896.
+Pages active:                                 142067.
+Pages inactive:                                89746.
+Pages speculative:                                 0.
+Pages wired down:                             135639.
+Pages occupied by compressor:                      0.
+Pageouts:                                          0.
+Swapouts:                                          0.
+14:31:35 procs=258
+aperitif=7
+load=sysctl: couldn't find format of oid 'vm.loadavg': No such file or directory
+Pages free:                                    40097.
+Pages active:                                  99888.
+Pages inactive:                               128016.
+Pages speculative:                                 0.
+Pages wired down:                             135679.
+Pages occupied by compressor:                      0.
+Pageouts:                                          0.
+Swapouts:                                          0.
+14:32:05 procs=258
+aperitif=7
+load=sysctl: couldn't find format of oid 'vm.loadavg': No such file or directory
+Pages free:                                    35716.
+Pages active:                                 107408.
+Pages inactive:                               127269.
+Pages speculative:                                 0.
+Pages wired down:                             135647.
+Pages occupied by compressor:                      0.
+Pageouts:                                          0.
+Swapouts:                                          0.
+14:32:35 procs=258
+aperitif=7
+load=sysctl: couldn't find format of oid 'vm.loadavg': No such file or directory
+Pages free:                                    25599.
+Pages active:                                 128449.
+Pages inactive:                               114078.
+Pages speculative:                                 0.
+Pages wired down:                             135675.
+Pages occupied by compressor:                      0.
+Pageouts:                                          0.
+Swapouts:                                          0.
+14:33:05 procs=258
+aperitif=7
+load=sysctl: couldn't find format of oid 'vm.loadavg': No such file or directory
+Pages free:                                    19784.
+Pages active:                                 132539.
+Pages inactive:                               125794.
+Pages speculative:                                 0.
+Pages wired down:                             135676.
+Pages occupied by compressor:                      0.
+Pageouts:                                          0.
+Swapouts:                                          0.
+14:33:35 procs=258
+aperitif=7
+load=sysctl: couldn't find format of oid 'vm.loadavg': No such file or directory
+Pages free:                                    17187.
+Pages active:                                 134718.
+Pages inactive:                               124303.
+Pages speculative:                                 0.
+Pages wired down:                             135671.
+Pages occupied by compressor:                      0.
+Pageouts:                                          0.
+Swapouts:                                          0.
+14:34:05 procs=258
+aperitif=7
+load=sysctl: couldn't find format of oid 'vm.loadavg': No such file or directory
+Pages free:                                    14854.
+Pages active:                                 140711.
+Pages inactive:                               116586.
+Pages speculative:                                 0.
+Pages wired down:                             135715.
+Pages occupied by compressor:                      0.
+Pageouts:                                          0.
+Swapouts:                                          0.
+14:34:35 procs=258
+aperitif=7
+load=sysctl: couldn't find format of oid 'vm.loadavg': No such file or directory
+Pages free:                                    17528.
+Pages active:                                 147598.
+Pages inactive:                               107400.
+Pages speculative:                                 0.
+Pages wired down:                             135729.
+Pages occupied by compressor:                      0.
+Pageouts:                                          0.
+Swapouts:                                          0.

@@ -1,0 +1,7 @@
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, False, False, False, False, False]
+Traceback (most recent call last):
+  File "/Users/darwin/Documents/iDroid-Handoff/device-validation-next/tests/guest/spawn_inheritance.py", line 39, in <module>
+    assert eof == [True]*4 + [False]*2
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError
+RC=1

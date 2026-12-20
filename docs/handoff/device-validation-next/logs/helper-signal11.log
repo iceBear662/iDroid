@@ -1,0 +1,39 @@
+# Selected kernel log evidence: Codex (Aperitif) guest faults
+# 2026-12-20, codex/helper-exit 1a2af2e0, 576; faults in files/mac/ikernel.log = 33
+# unique signal/code/pc/fault: [('11', '2', '0x1858de3e4', '0x410000030')]
+
+ikernel: guest fault (/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/159.0.8154.108/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif) pid 485): signal 11 code 2 pc 0x1858de3e4 lr 0x1858de088 sp 0x17019cc90 fault 0x410000030 tid 22849 ticks 4547082738
+ikernel: guest fault (/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/159.0.8154.108/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif) pid 495): signal 11 code 2 pc 0x1858de3e4 lr 0x1858de088 sp 0x170110c90 fault 0x410000030 tid 23259 ticks 4669667763
+ikernel: guest fault (/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/159.0.8154.108/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif) pid 499): signal 11 code 2 pc 0x1858de3e4 lr 0x1858de088 sp 0x170110c90 fault 0x410000030 tid 23469 ticks 4826621343
+
+# one decoded register/frame block:
+ikernel: guest fault (/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/159.0.8154.108/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif) pid 485): signal 11 code 2 pc 0x1858de3e4 lr 0x1858de088 sp 0x17019cc90 fault 0x410000030 tid 22849 ticks 4547082738
+  x0  0000000410000000 x1  00000001eeafc318 x2  000000017019ccec x3  0000000000000000
+  x4  0000000000000065 x5  0000000000000065 x6  0000000000000000 x7  0000000000000000
+  x8  00000000000001f5 x9  0000000000000004 x10 0000000000000001 x11 eb3ca0fc7cc7b8d2
+  x12 0000000000000001 x13 0000000000000010 x14 000000017019cb90 x15 001ffe8000000000
+  x16 ffffffffffffffee x17 0000000180547ad0 x18 000000017019f0e0 x19 00000000000001f5
+  x20 0000000410000000 x21 0000001401b5b8b0 x22 00000001ed836ce0 x23 000000017019ceb0
+  x24 0000000000000000 x25 00000001e2330fc8 x26 00000001e2330fc8 x27 00000001ed897000
+  x28 0000000000000000 x29 000000017019cca0 x30 00000001858de088 x31 0000000000000000
+  frame  0 0x1858de088 pid 485 tid 22849
+  frame  1 0x1858dd6ec pid 485 tid 22849
+  frame  2 0x1858dd4c0 pid 485 tid 22849
+  frame  3 0x1858dd348 pid 485 tid 22849
+  frame  4 0x1858dd2b0 pid 485 tid 22849
+  frame  5 0x185bcd3e4 pid 485 tid 22849
+  frame  6 0x185bf75ec pid 485 tid 22849
+  frame  7 0x185bccdf0 pid 485 tid 22849
+  frame  8 0x185bcc80c pid 485 tid 22849
+  frame  9 0x185bcae60 pid 485 tid 22849
+  frame 10 0x18472082c pid 485 tid 22849
+  frame 11 0x1850bf6d4 pid 485 tid 22849
+  frame 12 0x18550ca34 pid 485 tid 22849
+  frame 13 0x1855265a0 pid 485 tid 22849
+  frame 14 0x185514fc0 pid 485 tid 22849
+  frame 15 0x185515abc pid 485 tid 22849
+  frame 16 0x18551ff58 pid 485 tid 22849
+  frame 17 0x18551f85c pid 485 tid 22849
+  frame 18 0x180588f80 pid 485 tid 22849
+  frame 19 0x180587cc4 pid 485 tid 22849
+ikernel: guest process ends on signal 11 pid 485 tid 22849 ticks 4569218387

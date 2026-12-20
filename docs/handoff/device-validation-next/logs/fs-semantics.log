@@ -1,0 +1,11 @@
+read-000 13 expected 13
+write-only 0 expected 0
+rdwr-write-only 13 expected 13
+truncate 13 expected 13
+existing 0 expected 0
+create 13 expected 13
+mkdir 13 expected 13
+rename 13 expected 13
+link 13 expected 0
+Failures: ['link']
+RC=1

@@ -1,0 +1,10 @@
+511dedc7bf26fef1364384df402b21de5ac39c8e92ae8523650eb66ffef3cdfc lib/arm64-v8a/libikernel.so
+bd7819be80cd1cda59be1a101da2b40537e7942c32bb5301d7472f83061827d1 lib/arm64-v8a/libgpuhost.so
+2c14df4c130136c698d211fd83c4ae8e36c3703a457f01bff4f96052c18a006d lib/arm64-v8a/libreims_vgpu.so
+83eb06df9258bd88db62da5c9ce6e3c5e72afef308ced169a08debbf7bd490c5 lib/arm64-v8a/libreims_vgpu_compile.so
+a81f99405eece19f914ee17a8a940e0d28fa0bc1a56b8b447d33fc37b6f4e177 lib/arm64-v8a/libidroidpanel.so
+b1b09fcc35423258b3d4631f29c1fe171a238717c49faf3d037c81d664328641 lib/arm64-v8a/libidroidrelay.so
+c05f3cd9b8cd4561b350d85a684105d45c7aa3fa9b74af524e1862d6dc3724ad lib/arm64-v8a/libidroid_vulkan.so
+e57ba9fa06b4b2ce9916e4db1f583c29aea608b4afcb58c99298b47085c6baa4 lib/arm64-v8a/libfwprep.so
+ab6c16cb798886348591c3c4d0a72c30623b03b96f6679347c1fb7e6a7481a27 <validation-work>/work/codex-helper-exit-2026-12-20/PadLab-codex-helper-exit-576-signed.apk
+Preflight passed for dev.pad4pro.lab 575 -> 576. Verify build provenance separately.

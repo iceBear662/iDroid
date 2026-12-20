@@ -1,0 +1,10 @@
+RUN1
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]
+RUN2
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]
+RUN3
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]
+RUN4
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]
+RUN5
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]

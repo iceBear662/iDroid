@@ -1,0 +1,19 @@
+before 50 50 getfd 0 inheritable True
+closed 50 errno 9
+left ready True eof True
+before 1024 1024 getfd 0 inheritable True
+closed 1024 errno 9
+left ready True eof True
+before 1820 1820 getfd 0 inheritable True
+closed 1820 errno 9
+left ready True eof True
+before 2100 2100 getfd 0 inheritable True
+closed 2100 errno 9
+left ready True eof True
+before 1200 1200 getfd 0 inheritable True
+closed 1200 errno 9
+left ready True eof True
+before 1300 1300 getfd 0 inheritable True
+closed 1300 errno 9
+left ready True eof True
+RC=0

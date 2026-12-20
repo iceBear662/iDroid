@@ -1,0 +1,20 @@
+2026年12月20日 星期日 14时26分16秒 CST
+646 1 ChatGPT rssMiB 585 cpu_ticks 821760000 sockets 9 pipes 16 visible_high 0
+656 646 Codex (Aperitif) rssMiB 353 cpu_ticks 325920000 sockets 6 pipes 2 visible_high 0
+657 646 Codex (Aperitif) rssMiB 330 cpu_ticks 10560000 sockets 10 pipes 4 visible_high 0
+659 646 Codex (Aperitif) rssMiB 322 cpu_ticks 3600000 sockets 0 pipes 2 visible_high 0
+661 646 bare-modifier-monitor rssMiB 116 cpu_ticks 3600000 sockets 2 pipes 0 visible_high 0
+664 646 Codex (Aperitif Renderer) rssMiB 334 cpu_ticks 3840000 sockets 0 pipes 2 visible_high 0
+748 646 Codex (Aperitif Renderer) rssMiB 371 cpu_ticks 112560000 sockets 0 pipes 2 visible_high 0
+parent no longer listed
+656 1 Codex (Aperitif) rssMiB 336 cpu_ticks 332160000 sockets 6 pipes 2 visible_high 0
+657 1 Codex (Aperitif) rssMiB 313 cpu_ticks 10560000 sockets 10 pipes 4 visible_high 0
+659 1 Codex (Aperitif) rssMiB 304 cpu_ticks 3600000 sockets 0 pipes 2 visible_high 0
+664 1 Codex (Aperitif Renderer) rssMiB 316 cpu_ticks 3840000 sockets 0 pipes 2 visible_high 0
+656 1 Codex (Aperitif) rssMiB 336 cpu_ticks 332160000 sockets 6 pipes 2 visible_high 0
+657 1 Codex (Aperitif) rssMiB 313 cpu_ticks 10800000 sockets 10 pipes 4 visible_high 0
+659 1 Codex (Aperitif) rssMiB 304 cpu_ticks 3840000 sockets 0 pipes 2 visible_high 0
+664 1 Codex (Aperitif Renderer) rssMiB 316 cpu_ticks 3840000 sockets 0 pipes 2 visible_high 0
+still listed after grace: [656, 657, 659, 664]
+WATCH_RC=0
+2026年12月20日 星期日 14时26分41秒 CST
