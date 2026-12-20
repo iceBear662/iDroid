@@ -5,6 +5,7 @@ import fcntl
 import os
 import select
 import socket
+import time
 
 lib = c.CDLL(None)
 attr, actions = c.c_void_p(), c.c_void_p()
@@ -32,9 +33,23 @@ try:
     for fd in targets:
         os.close(fd)
     targets.clear()
-    ready = set(select.select(peers, [], [], 0.3)[0])
+    # A single select() returns as soon as the lowest fd closes. Wait for the
+    # other descriptors within the same deadline instead of sampling only
+    # when fd 50 becomes readable.
+    deadline = time.monotonic() + 0.3
+    pending = set(peers)
+    eof = [False] * len(peers)
+    while pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ready = select.select(list(pending), [], [], remaining)[0]
+        if not ready:
+            break
+        for peer in ready:
+            eof[peers.index(peer)] = peer.recv(1) == b""
+            pending.remove(peer)
     assert os.waitpid(pid.value, os.WNOHANG)[0] == 0, "child already gone"
-    eof = [p in ready and p.recv(1) == b"" for p in peers]
     print("EOF for low, 1024, 1820, 2100, inherit, dup2:", eof)
     assert eof == [True]*4 + [False]*2
 finally:
