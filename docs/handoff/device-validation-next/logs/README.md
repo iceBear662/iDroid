@@ -25,3 +25,6 @@ Notes:
 - `chatgpt-rollback-comparison.md` and `chatgpt-open-probe-575.log` are the
   follow-up evidence after the user reported ChatGPT would not open on 576;
   a same-data 575 rollback restored the UI within 15 seconds.
+
+- `fix577-*`：修复候选 577 的 host/runtime/FS-device 日志、kernel log、build state。
+  根因与 bisect 记录在 `../FIX_577.md`。

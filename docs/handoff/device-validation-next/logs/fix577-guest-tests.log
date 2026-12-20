@@ -1,0 +1,448 @@
+2026年12月20日 星期日 15时11分48秒 CST
+read-000 13 expected 13
+write-only 0 expected 0
+rdwr-write-only 13 expected 13
+truncate 13 expected 13
+existing 0 expected 0
+create 13 expected 13
+mkdir 13 expected 13
+rename 13 expected 13
+link 13 expected 0
+Failures: ['link']
+FS_SEMANTICS_RC=1
+2026年12月20日 星期日 15时11分48秒 CST
+fd 6 retained True expected True
+fd 4 retained False expected False
+fd 5 retained False expected False
+round=1 converted_socket status=0 elapsed=0.276s
+PASS inherited socket and CLOEXEC EOF
+round=1 execsocket status=0 elapsed=2.192s
+PASS Mach queue full, timeout, receive, resend 0.025097165999994786
+round=1 port_limit status=0 elapsed=0.126s
+empty poll wakeups in 300 ms: 0
+100 reactivations passed
+PASS queue alias, raw I/O, disable, enable, delete
+round=1 kqueue_poll_idle status=0 elapsed=0.425s
+host_statistics 3 [56062879, 0, 227268705, 0]
+host_statistics 2 [35034, 128485, 206653, 123886, 0, 0]
+host_statistics64 4 [35034, 128485, 206653, 123886, 0, 0]
+host_statistics 1 [13556, 15198, 15667, 0, 0, 0]
+CPU tick deltas [73, 0, 727, 0]
+processes 202
+round=1 macos_host_stats status=0 elapsed=1.134s
+sandbox unresolved path errno 62 expected 62
+msync 1 errno 0 expected 0
+msync 16 errno 0 expected 0
+msync 17 errno 22 expected 22
+msync_nocancel errno 0 expected 0
+fdatasync errno 0 expected 0
+fdatasync invalid errno 9 expected 9
+set errno 0 expected 0
+get followed errno 0 expected 0
+get restricted errno 62 expected 62
+set restricted errno 62 expected 62
+remove restricted errno 62 expected 62
+get beneath errno 45 expected 45
+verify unchanged errno 0 expected 0
+PASS P1 guest compatibility
+round=1 p1_compat status=0 elapsed=0.132s
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]
+round=1 spawn_inheritance status=0 elapsed=1.126s
+PASS parent NOTE_EXIT and socket EOF
+round=1 parent_exit_events status=0 elapsed=0.124s
+Failures: []
+RUNTIME_1_RC=0
+2026年12月20日 星期日 15时11分53秒 CST
+fd 6 retained True expected True
+fd 4 retained False expected False
+fd 5 retained False expected False
+round=1 converted_socket status=0 elapsed=0.273s
+PASS inherited socket and CLOEXEC EOF
+round=1 execsocket status=0 elapsed=2.252s
+PASS Mach queue full, timeout, receive, resend 0.02523654099999817
+round=1 port_limit status=0 elapsed=0.133s
+empty poll wakeups in 300 ms: 0
+100 reactivations passed
+PASS queue alias, raw I/O, disable, enable, delete
+round=1 kqueue_poll_idle status=0 elapsed=0.428s
+host_statistics 3 [56063389, 0, 227272765, 0]
+host_statistics 2 [34999, 127772, 207429, 123894, 0, 0]
+host_statistics64 4 [34999, 127772, 207429, 123894, 0, 0]
+host_statistics 1 [13431, 15145, 15647, 0, 0, 0]
+CPU tick deltas [187, 0, 612, 0]
+processes 202
+round=1 macos_host_stats status=0 elapsed=1.135s
+sandbox unresolved path errno 62 expected 62
+msync 1 errno 0 expected 0
+msync 16 errno 0 expected 0
+msync 17 errno 22 expected 22
+msync_nocancel errno 0 expected 0
+fdatasync errno 0 expected 0
+fdatasync invalid errno 9 expected 9
+set errno 0 expected 0
+get followed errno 0 expected 0
+get restricted errno 62 expected 62
+set restricted errno 62 expected 62
+remove restricted errno 62 expected 62
+get beneath errno 45 expected 45
+verify unchanged errno 0 expected 0
+PASS P1 guest compatibility
+round=1 p1_compat status=0 elapsed=0.182s
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]
+round=1 spawn_inheritance status=0 elapsed=1.142s
+PASS parent NOTE_EXIT and socket EOF
+round=1 parent_exit_events status=0 elapsed=0.121s
+fd 6 retained True expected True
+fd 4 retained False expected False
+fd 5 retained False expected False
+round=2 converted_socket status=0 elapsed=0.273s
+PASS inherited socket and CLOEXEC EOF
+round=2 execsocket status=0 elapsed=2.205s
+PASS Mach queue full, timeout, receive, resend 0.025124374999990096
+round=2 port_limit status=0 elapsed=0.130s
+empty poll wakeups in 300 ms: 0
+100 reactivations passed
+PASS queue alias, raw I/O, disable, enable, delete
+round=2 kqueue_poll_idle status=0 elapsed=0.426s
+host_statistics 3 [56063809, 0, 227276857, 0]
+host_statistics 2 [35351, 112222, 221622, 123891, 0, 0]
+host_statistics64 4 [35351, 112222, 221622, 123891, 0, 0]
+host_statistics 1 [13396, 15109, 15633, 0, 0, 0]
+CPU tick deltas [157, 0, 643, 0]
+processes 202
+round=2 macos_host_stats status=0 elapsed=1.134s
+sandbox unresolved path errno 62 expected 62
+msync 1 errno 0 expected 0
+msync 16 errno 0 expected 0
+msync 17 errno 22 expected 22
+msync_nocancel errno 0 expected 0
+fdatasync errno 0 expected 0
+fdatasync invalid errno 9 expected 9
+set errno 0 expected 0
+get followed errno 0 expected 0
+get restricted errno 62 expected 62
+set restricted errno 62 expected 62
+remove restricted errno 62 expected 62
+get beneath errno 45 expected 45
+verify unchanged errno 0 expected 0
+PASS P1 guest compatibility
+round=2 p1_compat status=0 elapsed=0.127s
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]
+round=2 spawn_inheritance status=0 elapsed=1.187s
+PASS parent NOTE_EXIT and socket EOF
+round=2 parent_exit_events status=0 elapsed=0.133s
+fd 6 retained True expected True
+fd 4 retained False expected False
+fd 5 retained False expected False
+round=3 converted_socket status=0 elapsed=0.229s
+PASS inherited socket and CLOEXEC EOF
+round=3 execsocket status=0 elapsed=2.190s
+PASS Mach queue full, timeout, receive, resend 0.025115624999955344
+round=3 port_limit status=0 elapsed=0.127s
+empty poll wakeups in 300 ms: 0
+100 reactivations passed
+PASS queue alias, raw I/O, disable, enable, delete
+round=3 kqueue_poll_idle status=0 elapsed=0.431s
+host_statistics 3 [56064389, 0, 227280718, 0]
+host_statistics 2 [32915, 115942, 221550, 123893, 0, 0]
+host_statistics64 4 [32915, 115942, 221550, 123893, 0, 0]
+host_statistics 1 [13604, 15125, 15635, 0, 0, 0]
+CPU tick deltas [133, 0, 669, 0]
+processes 202
+round=3 macos_host_stats status=0 elapsed=1.139s
+sandbox unresolved path errno 62 expected 62
+msync 1 errno 0 expected 0
+msync 16 errno 0 expected 0
+msync 17 errno 22 expected 22
+msync_nocancel errno 0 expected 0
+fdatasync errno 0 expected 0
+fdatasync invalid errno 9 expected 9
+set errno 0 expected 0
+get followed errno 0 expected 0
+get restricted errno 62 expected 62
+set restricted errno 62 expected 62
+remove restricted errno 62 expected 62
+get beneath errno 45 expected 45
+verify unchanged errno 0 expected 0
+PASS P1 guest compatibility
+round=3 p1_compat status=0 elapsed=0.121s
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]
+round=3 spawn_inheritance status=0 elapsed=1.194s
+PASS parent NOTE_EXIT and socket EOF
+round=3 parent_exit_events status=0 elapsed=0.182s
+fd 6 retained True expected True
+fd 4 retained False expected False
+fd 5 retained False expected False
+round=4 converted_socket status=0 elapsed=0.281s
+PASS inherited socket and CLOEXEC EOF
+round=4 execsocket status=0 elapsed=2.256s
+PASS Mach queue full, timeout, receive, resend 0.025454582999998365
+round=4 port_limit status=0 elapsed=0.129s
+empty poll wakeups in 300 ms: 0
+100 reactivations passed
+PASS queue alias, raw I/O, disable, enable, delete
+round=4 kqueue_poll_idle status=0 elapsed=0.430s
+host_statistics 3 [56064786, 0, 227284896, 0]
+host_statistics 2 [33344, 116010, 220942, 123876, 0, 0]
+host_statistics64 4 [33344, 116010, 220942, 123876, 0, 0]
+host_statistics 1 [13476, 15072, 15616, 0, 0, 0]
+CPU tick deltas [56, 0, 747, 0]
+processes 202
+round=4 macos_host_stats status=0 elapsed=1.138s
+sandbox unresolved path errno 62 expected 62
+msync 1 errno 0 expected 0
+msync 16 errno 0 expected 0
+msync 17 errno 22 expected 22
+msync_nocancel errno 0 expected 0
+fdatasync errno 0 expected 0
+fdatasync invalid errno 9 expected 9
+set errno 0 expected 0
+get followed errno 0 expected 0
+get restricted errno 62 expected 62
+set restricted errno 62 expected 62
+remove restricted errno 62 expected 62
+get beneath errno 45 expected 45
+verify unchanged errno 0 expected 0
+PASS P1 guest compatibility
+round=4 p1_compat status=0 elapsed=0.130s
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]
+round=4 spawn_inheritance status=0 elapsed=1.188s
+PASS parent NOTE_EXIT and socket EOF
+round=4 parent_exit_events status=0 elapsed=0.132s
+fd 6 retained True expected True
+fd 4 retained False expected False
+fd 5 retained False expected False
+round=5 converted_socket status=0 elapsed=0.270s
+PASS inherited socket and CLOEXEC EOF
+round=5 execsocket status=0 elapsed=2.197s
+PASS Mach queue full, timeout, receive, resend 0.025106250000021646
+round=5 port_limit status=0 elapsed=0.124s
+empty poll wakeups in 300 ms: 0
+100 reactivations passed
+PASS queue alias, raw I/O, disable, enable, delete
+round=5 kqueue_poll_idle status=0 elapsed=0.433s
+host_statistics 3 [56065262, 0, 227288913, 0]
+host_statistics 2 [33325, 118094, 218940, 123886, 0, 0]
+host_statistics64 4 [33325, 118094, 218940, 123886, 0, 0]
+host_statistics 1 [13998, 15154, 15640, 0, 0, 0]
+CPU tick deltas [87, 0, 716, 0]
+processes 202
+round=5 macos_host_stats status=0 elapsed=1.138s
+sandbox unresolved path errno 62 expected 62
+msync 1 errno 0 expected 0
+msync 16 errno 0 expected 0
+msync 17 errno 22 expected 22
+msync_nocancel errno 0 expected 0
+fdatasync errno 0 expected 0
+fdatasync invalid errno 9 expected 9
+set errno 0 expected 0
+get followed errno 0 expected 0
+get restricted errno 62 expected 62
+set restricted errno 62 expected 62
+remove restricted errno 62 expected 62
+get beneath errno 45 expected 45
+verify unchanged errno 0 expected 0
+PASS P1 guest compatibility
+round=5 p1_compat status=0 elapsed=0.131s
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]
+round=5 spawn_inheritance status=0 elapsed=1.198s
+PASS parent NOTE_EXIT and socket EOF
+round=5 parent_exit_events status=0 elapsed=0.130s
+fd 6 retained True expected True
+fd 4 retained False expected False
+fd 5 retained False expected False
+round=6 converted_socket status=0 elapsed=0.282s
+PASS inherited socket and CLOEXEC EOF
+round=6 execsocket status=0 elapsed=2.207s
+PASS Mach queue full, timeout, receive, resend 0.025116042000036032
+round=6 port_limit status=0 elapsed=0.127s
+empty poll wakeups in 300 ms: 0
+100 reactivations passed
+PASS queue alias, raw I/O, disable, enable, delete
+round=6 kqueue_poll_idle status=0 elapsed=0.426s
+host_statistics 3 [56065675, 0, 227293014, 0]
+host_statistics 2 [32550, 118829, 218937, 123889, 0, 0]
+host_statistics64 4 [32550, 118829, 218937, 123889, 0, 0]
+host_statistics 1 [13838, 15083, 15611, 0, 0, 0]
+CPU tick deltas [114, 0, 689, 0]
+processes 202
+round=6 macos_host_stats status=0 elapsed=1.134s
+sandbox unresolved path errno 62 expected 62
+msync 1 errno 0 expected 0
+msync 16 errno 0 expected 0
+msync 17 errno 22 expected 22
+msync_nocancel errno 0 expected 0
+fdatasync errno 0 expected 0
+fdatasync invalid errno 9 expected 9
+set errno 0 expected 0
+get followed errno 0 expected 0
+get restricted errno 62 expected 62
+set restricted errno 62 expected 62
+remove restricted errno 62 expected 62
+get beneath errno 45 expected 45
+verify unchanged errno 0 expected 0
+PASS P1 guest compatibility
+round=6 p1_compat status=0 elapsed=0.132s
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]
+round=6 spawn_inheritance status=0 elapsed=1.131s
+PASS parent NOTE_EXIT and socket EOF
+round=6 parent_exit_events status=0 elapsed=0.120s
+fd 6 retained True expected True
+fd 4 retained False expected False
+fd 5 retained False expected False
+round=7 converted_socket status=0 elapsed=0.231s
+PASS inherited socket and CLOEXEC EOF
+round=7 execsocket status=0 elapsed=2.188s
+PASS Mach queue full, timeout, receive, resend 0.02523833300000433
+round=7 port_limit status=0 elapsed=0.130s
+empty poll wakeups in 300 ms: 0
+100 reactivations passed
+PASS queue alias, raw I/O, disable, enable, delete
+round=7 kqueue_poll_idle status=0 elapsed=0.426s
+host_statistics 3 [56066149, 0, 227296932, 0]
+host_statistics 2 [35109, 117530, 217957, 123885, 0, 0]
+host_statistics64 4 [35109, 117530, 217957, 123885, 0, 0]
+host_statistics 1 [13932, 15081, 15607, 0, 0, 0]
+CPU tick deltas [102, 0, 698, 0]
+processes 202
+round=7 macos_host_stats status=0 elapsed=1.141s
+sandbox unresolved path errno 62 expected 62
+msync 1 errno 0 expected 0
+msync 16 errno 0 expected 0
+msync 17 errno 22 expected 22
+msync_nocancel errno 0 expected 0
+fdatasync errno 0 expected 0
+fdatasync invalid errno 9 expected 9
+set errno 0 expected 0
+get followed errno 0 expected 0
+get restricted errno 62 expected 62
+set restricted errno 62 expected 62
+remove restricted errno 62 expected 62
+get beneath errno 45 expected 45
+verify unchanged errno 0 expected 0
+PASS P1 guest compatibility
+round=7 p1_compat status=0 elapsed=0.131s
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]
+round=7 spawn_inheritance status=0 elapsed=1.187s
+PASS parent NOTE_EXIT and socket EOF
+round=7 parent_exit_events status=0 elapsed=0.182s
+fd 6 retained True expected True
+fd 4 retained False expected False
+fd 5 retained False expected False
+round=8 converted_socket status=0 elapsed=0.280s
+PASS inherited socket and CLOEXEC EOF
+round=8 execsocket status=0 elapsed=2.194s
+PASS Mach queue full, timeout, receive, resend 0.025174709000054918
+round=8 port_limit status=0 elapsed=0.183s
+empty poll wakeups in 300 ms: 0
+100 reactivations passed
+PASS queue alias, raw I/O, disable, enable, delete
+round=8 kqueue_poll_idle status=0 elapsed=0.483s
+host_statistics 3 [56066571, 0, 227301153, 0]
+host_statistics 2 [34287, 120111, 215146, 123878, 0, 0]
+host_statistics64 4 [34287, 120111, 215146, 123878, 0, 0]
+host_statistics 1 [13777, 15030, 15588, 0, 0, 0]
+CPU tick deltas [74, 0, 730, 0]
+processes 202
+round=8 macos_host_stats status=0 elapsed=1.142s
+sandbox unresolved path errno 62 expected 62
+msync 1 errno 0 expected 0
+msync 16 errno 0 expected 0
+msync 17 errno 22 expected 22
+msync_nocancel errno 0 expected 0
+fdatasync errno 0 expected 0
+fdatasync invalid errno 9 expected 9
+set errno 0 expected 0
+get followed errno 0 expected 0
+get restricted errno 62 expected 62
+set restricted errno 62 expected 62
+remove restricted errno 62 expected 62
+get beneath errno 45 expected 45
+verify unchanged errno 0 expected 0
+PASS P1 guest compatibility
+round=8 p1_compat status=0 elapsed=0.130s
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]
+round=8 spawn_inheritance status=0 elapsed=1.187s
+PASS parent NOTE_EXIT and socket EOF
+round=8 parent_exit_events status=0 elapsed=0.182s
+fd 6 retained True expected True
+fd 4 retained False expected False
+fd 5 retained False expected False
+round=9 converted_socket status=0 elapsed=0.282s
+PASS inherited socket and CLOEXEC EOF
+round=9 execsocket status=0 elapsed=2.248s
+PASS Mach queue full, timeout, receive, resend 0.02530120800003033
+round=9 port_limit status=0 elapsed=0.131s
+empty poll wakeups in 300 ms: 0
+100 reactivations passed
+PASS queue alias, raw I/O, disable, enable, delete
+round=9 kqueue_poll_idle status=0 elapsed=0.425s
+host_statistics 3 [56067093, 0, 227305188, 0]
+host_statistics 2 [33326, 121360, 215222, 123880, 0, 0]
+host_statistics64 4 [33326, 121360, 215222, 123880, 0, 0]
+host_statistics 1 [13634, 14979, 15568, 0, 0, 0]
+CPU tick deltas [300, 0, 501, 0]
+processes 202
+round=9 macos_host_stats status=0 elapsed=1.129s
+sandbox unresolved path errno 62 expected 62
+msync 1 errno 0 expected 0
+msync 16 errno 0 expected 0
+msync 17 errno 22 expected 22
+msync_nocancel errno 0 expected 0
+fdatasync errno 0 expected 0
+fdatasync invalid errno 9 expected 9
+set errno 0 expected 0
+get followed errno 0 expected 0
+get restricted errno 62 expected 62
+set restricted errno 62 expected 62
+remove restricted errno 62 expected 62
+get beneath errno 45 expected 45
+verify unchanged errno 0 expected 0
+PASS P1 guest compatibility
+round=9 p1_compat status=0 elapsed=0.132s
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]
+round=9 spawn_inheritance status=0 elapsed=1.189s
+PASS parent NOTE_EXIT and socket EOF
+round=9 parent_exit_events status=0 elapsed=0.181s
+fd 6 retained True expected True
+fd 4 retained False expected False
+fd 5 retained False expected False
+round=10 converted_socket status=0 elapsed=0.236s
+PASS inherited socket and CLOEXEC EOF
+round=10 execsocket status=0 elapsed=2.189s
+PASS Mach queue full, timeout, receive, resend 0.025120375000028616
+round=10 port_limit status=0 elapsed=0.182s
+empty poll wakeups in 300 ms: 0
+100 reactivations passed
+PASS queue alias, raw I/O, disable, enable, delete
+round=10 kqueue_poll_idle status=0 elapsed=0.484s
+host_statistics 3 [56067848, 0, 227309019, 0]
+host_statistics 2 [34138, 122672, 213332, 123878, 0, 0]
+host_statistics64 4 [34138, 122672, 213332, 123878, 0, 0]
+host_statistics 1 [13583, 14946, 15554, 0, 0, 0]
+CPU tick deltas [4294967261, 0, 835, 0]
+processes 202
+round=10 macos_host_stats status=0 elapsed=1.131s
+sandbox unresolved path errno 62 expected 62
+msync 1 errno 0 expected 0
+msync 16 errno 0 expected 0
+msync 17 errno 22 expected 22
+msync_nocancel errno 0 expected 0
+fdatasync errno 0 expected 0
+fdatasync invalid errno 9 expected 9
+set errno 0 expected 0
+get followed errno 0 expected 0
+get restricted errno 62 expected 62
+set restricted errno 62 expected 62
+remove restricted errno 62 expected 62
+get beneath errno 45 expected 45
+verify unchanged errno 0 expected 0
+PASS P1 guest compatibility
+round=10 p1_compat status=0 elapsed=0.134s
+EOF for low, 1024, 1820, 2100, inherit, dup2: [True, True, True, True, False, False]
+round=10 spawn_inheritance status=0 elapsed=1.191s
+PASS parent NOTE_EXIT and socket EOF
+round=10 parent_exit_events status=0 elapsed=0.132s
+Failures: []
+RUNTIME_10_RC=0
+2026年12月20日 星期日 15时12分50秒 CST

@@ -114,3 +114,13 @@ SHA-256 = `511dedc7…`，与 `build/android/ikernel` 及 APK 内
 `firstInstallTime` 保持，官方 1154 未动。575 上 `open -a ChatGPT` 15 秒内
 恢复原登录会话；575 当前 `ikernel.log` 的 guest fault/signal 11 均为 0。
 **当前设备状态：PadLab 575，官方 1154；候选 576 未标 stable。**
+
+## 修复候选 577（15:09）
+
+- 修复源：`codex/helper-exit-fix` `1279ba8a`，tree `7f7b05c5`；
+  同修复 cherry-pick 到本分支 `e51c9a64`。
+- 版本：577 / `lab-codex-helper-exit-fix`；
+  APK SHA-256 `e86734e2c84f091884675ffe2342457217fa63da09469963f8b449a399ba4745`；
+  kernel SHA-256 `20e54dc48edefb78fec4a4e35a38a87b8f81ea52365e086b09b5c85b5b595747`。
+- 安装后数据 inode 1280068、firstInstallTime 保持，官方 1154 未动。
+- **当前设备状态：PadLab 577，官方 1154**；修复与验证见 [FIX_577.md](FIX_577.md)。

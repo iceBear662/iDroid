@@ -3,6 +3,13 @@
 所有测试在 OPD2409 / Android 16 的 PadLab 576 上运行；
 macOS 客体是原 575 的 27.2.1（26B131）数据。
 
+> **修复候选 577 的复测**（15:09–15:15；不同安装、相同用户数据）：
+> `scripts/test-host.sh` rc=0（含新 remote-window host 断言）；
+> `runtime_regression.py --rounds 1` 8/8、`--rounds 10` 80/80，均 Failures: []；
+> `FS-device` 的 `workqtest` + `pathtest` rc=0（SHA256SUMS 全 OK）；
+> `fs_semantics.py` 仍只有已知 `link` EACCES(13) 一项失败。
+> 详见 [FIX_577.md](FIX_577.md) 和 `logs/fix577-*`。
+
 ## 1. Android host 测试
 
 ### 1.1 首轮：旧测试期望与新 MIG 语义冲突

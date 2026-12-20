@@ -1,0 +1,42 @@
+ikernel: cpu_topo: 8 CPUs (2 P, 6 E)
+ikernel: battery: 100%, external power, status 5, 4367 mV, 0 mA, 11582 mAh, 161 cycles
+ikernel: torch: flash present, available=1, on=0, max_strength=4
+ikernel: wifi: on, associated, sec=1, rssi=-47 dBm, freq=5220 MHz, 573 Mbps, en0 IPv4=present
+[pid 2 fd 2] mount_by_role:529: Mounting /dev/disk0s1s4 on /System/Volumes/VM
+[pid 7 fd 2] About to call the FIPS_POST function in the corecrypto.dylib
+[pid 15 fd 2] endpointsecurityd: Starting early boot task
+[pid 16 fd 2] tzinit: 
+[pid 16 fd 2] Unable to locate data; resetting to system partition
+[pid 16 fd 2] : 
+[pid 53 fd 2] kern.prng.user_reseed_count: 0
+ikernel: panel link on /data/user/0/dev.pad4pro.lab/files/mac/panel.sock
+ikernel: volume link on /data/user/0/dev.pad4pro.lab/files/mac/volume.sock
+ikernel: audio link on /data/user/0/dev.pad4pro.lab/files/mac/audio.sock
+ikernel: speaker: 48000 Hz, 2 channels, 16 bits
+ikernel: pid 124 (/System/Library/Frameworks/VideoToolbox.framework/Versions/A/XPCServices/VTEncoderXPCService.xpc/Contents/MacOS/VTEncoderXPCService, host 10276) ended without notice: host signal 9
+ikernel: pid 106 (/System/Library/Frameworks/InputMethodKit.framework/Versions/A/Resources/imklaunchagent, host 9951) ended without notice: host signal 9
+ikernel: pid 105 (/System/Library/CoreServices/PreloginSystemBannerRenderer.app/Contents/MacOS/PreloginSystemBannerRenderer, host 9950) ended without notice: host signal 9
+ikernel: pid 107 (/usr/libexec/UserEventAgent, host 9953) ended without notice: host signal 9
+ikernel: pid 118 (/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/XPCServices/com.apple.hiservices-xpcservice.xpc/Contents/MacOS/com.apple.hiservices-xpcservice, host 10205) ended without notice: host signal 9
+ikernel: pid 128 (/System/Library/PrivateFrameworks/ViewBridge.framework/Versions/A/XPCServices/ViewBridgeAuxiliary.xpc/Contents/MacOS/ViewBridgeAuxiliary, host 10390) ended without notice: host signal 9
+ikernel: pid 140 (/usr/sbin/universalaccessd, host 10657) ended without notice: host signal 9
+ikernel: pid 104 (/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent, host 9948) ended without notice: host signal 9
+ikernel: pid 108 (/System/Library/CoreServices/WiFiAgent.app/Contents/MacOS/WiFiAgent, host 9956) ended without notice: host signal 9
+ikernel: pid 109 (/Applications/UURemote.app/Contents/MacOS/UURemoteService, host 9958) ended without notice: host signal 9
+ikernel: pid 111 (/usr/libexec/pkd, host 9983) ended without notice: host signal 9
+ikernel: pid 125 (/System/Library/PrivateFrameworks/WiFiPolicy.framework/XPCServices/WiFiCloudAssetsXPCService.xpc/Contents/MacOS/WiFiCloudAssetsXPCService, host 10349) ended without notice: host signal 9
+ikernel: pid 126 (/System/Library/PrivateFrameworks/CascadeSets.framework/Versions/A/XPCServices/SetStoreUpdateService.xpc/Contents/MacOS/SetStoreUpdateService, host 10361) ended without notice: host signal 9
+ikernel: pid 227 (/System/Library/CoreServices/Screen Time.app/Contents/PlugIns/ScreenTimeWidgetExtension.appex/Contents/MacOS/ScreenTimeWidgetExtension, host 12375) ended without notice: host signal 9
+ikernel: pid 245 (/System/Library/CoreServices/Screen Time.app/Contents/PlugIns/ScreenTimeWidgetExtension.appex/Contents/MacOS/ScreenTimeWidgetExtension, host 12855) ended without notice: host signal 9
+ikernel: pid 304 (/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex, host 13541) ended without notice: host signal 15
+ikernel: pid 343 (/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl, host 14301) ended without notice: host signal 15
+ikernel: pid 344 (/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl, host 14306) ended without notice: host signal 15
+ikernel: pid 349 (/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl, host 14497) ended without notice: host signal 15
+ikernel: pid 350 (/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl, host 14499) ended without notice: host signal 15
+ikernel: pid 371 (/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl, host 14845) ended without notice: host signal 15
+ikernel: pid 372 (/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl, host 14856) ended without notice: host signal 15
+ikernel: pid 395 (/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl, host 15383) ended without notice: host signal 15
+ikernel: pid 399 (/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl, host 15506) ended without notice: host signal 15
+ikernel: pid 401 (/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl, host 15516) ended without notice: host signal 15
+ikernel: pid 407 (/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl, host 15668) ended without notice: host signal 15
+ikernel: pid 406 (/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl, host 15667) ended without notice: host signal 15

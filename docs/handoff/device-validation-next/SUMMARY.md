@@ -4,6 +4,11 @@
 设备：OPD2409 / Android 16 / SDK 36；macOS 客体 27.2.1（`26B131`）。
 基线：设备原有 **PadLab 575**（`lab-codex-stable`），官方 `dev.idroid.panel` 1154 未动。
 
+> **2026-12-20 15:15 修复候选 577**：已定位 576 ChatGPT 白屏/Helper signal 11
+> 为首个坏提交 `fb1ecff8` 的 remote-window 冲突，并以
+> `1279ba8a`（device-validation `e51c9a64`）修复；ChatGPT 恢复、
+> host/runtime/FS-device 回归通过。详见 [FIX_577.md](FIX_577.md)。
+
 ## 结论
 
 **候选 576 未通过本轮完整验收，不标 stable。** 同树构建、签名/版本预检、安装、

@@ -1,0 +1,13 @@
+source branch: codex/helper-exit-fix
+source commit: 1279ba8aaade9f353dc5ce852f6e03e4e225c1be
+source tree:   7f7b05c5bd1096c232473f0f8d710a8c1514b256
+device-validation branch commit after cherry-pick: e51c9a64
+versionCode: 577
+versionName: lab-codex-helper-exit-fix
+APK SHA-256: e86734e2c84f091884675ffe2342457217fa63da09469963f8b449a399ba4745
+kernel SHA-256: 20e54dc48edefb78fec4a4e35a38a87b8f81ea52365e086b09b5c85b5b595747
+data inode: 1280068
+firstInstallTime: 2026-12-13 20:21:08
+official dev.idroid.panel: 1154
+guest fault after ChatGPT launch (22s): 0
+signal 11 after ChatGPT launch (22s): 0
