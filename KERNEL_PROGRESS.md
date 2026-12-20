@@ -204,3 +204,11 @@
 - FS3 linkat 默认处理末端链接本身，识别 FOLLOW 与 NOFOLLOW_ANY，拒绝未知位。WebKit 回退加锁后复查 inode，限制计数溢出及重复发布。保留 pathtest 要求的无关目录 EACCES，未用文件复制冒充普通硬链接。Android ARM64 bsd_fs.cpp 编译与 pathtest 链接成功。新增 tests/guest/fs_semantics.py，当前旧内核复现 000 读取、只写 RDWR、只读目录三类变更及 link 共 6 处失败，见 fs-review/old-fs.log。
 
 - FS4 fwprep 保留原生硬链接优先，替换时在目标目录私有临时目录暂存，失败保留旧目标。宿主拒绝链接时，仅安装树内不可变 dyld cache 的别名使用相对符号链接，共享安装后原位补丁，其余文件保留独立复制。TestInstallSubcache 和新增目的文件保护测试通过。umask 022 重跑 TestPrepareMacOSDataUmaskAndLaunchAgents 通过（原会话 077 影响测试准备，未改系统设置）。TestExtractWorkers 在旧客体仍无法获得原生硬链接。
+
+- FS5 修复窄权限创建把 umask 已屏蔽的组及其他权限加回的问题。chmod/fchmod 发布虚拟权限失败时返回错误并尝试还原宿主权限。新增文件和目录在元数据写入失败时收紧权限，不按可能已被替换的名称删除。路径和描述符错误注入测试通过，3 个源文件交叉编译通过。旧内核新增复现 file/directory umask 两项，fs_semantics 合计 8 个失败，仍要用新版实测。
+
+- FS6 在独立 fork 内以 501 身份测试实际 spawn_open、chmod 扩展属性、禁止截断、已开 fd、只读目录 O_CREAT 两条路径。含该用例的 workqtest 与最新版 ikernel 均已用 Zig + Android sysroot 交叉编译、静态链接成功，不等同官方 NDK CMake 构建或实机通过。日志在 continuation/fs-review 下。
+
+- FS7 Host 复跑保留 host.log 原始 6 个 DNS 子测试失败。仅当建立参照链接收到 AccessDeniedException 时，DNS 测试保留打开通道防止旧 inode 重用，比对非空 fileKey，其他环境仍走 Files.isSameFile。新增相同内容替换的阴性对照，12/12 通过。此项只验证 DNS 发布，不计入内核硬链接验收。
+
+- FS8 实机入口与复跑结果。原生 pathtest 和 workqtest 可先做 Android ARM64 API 33+ 独立测试。脚本 sh -n 通过，模拟 ADB 验证成功、失败退出码、非法路径和清理，未连接设备。实际构建含 51 个内核源单元，静态 ELF 的 SHA256 为 7f3ab5461b778956465a5beb5ea50f68800c4b63dfd24e3052474ae5ee344308。未签名、打包 APK 或部署。交接目录 continuation/fs-review/ 下保留 FS-device.tar.gz、final/ikernel 和日志。8/8 源码专项、49/49 脚本通过，host-after.log 74 个方法 73 通过，仅 Linux pidfd 跳过。Go 在 umask 022 下 120 通过、6 失败、1 跳过，剩余权限 4 项、硬链接 1 项、hdiutil 1 项；gpu-perf 11/12，000 读取仍失败。当前旧客体 10 轮 70/80，失败仍集中于 spawn_inheritance。实机需复跑 fs_semantics 和 80 项次，不可将本机源码验证视为实机通过。

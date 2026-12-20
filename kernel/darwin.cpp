@@ -142,11 +142,22 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
     uint16_t v = static_cast<uint16_t>(perms);
     if (host_perms != perms) {
-      if (fd >= 0) fsetxattr(fd, kModeAttr, &v, 2, 0);
-      else setxattr(host_path, kModeAttr, &v, 2, 0);
+      r = fd >= 0 ? fsetxattr(fd, kModeAttr, &v, sizeof v, 0)
+                  : setxattr(host_path, kModeAttr, &v, sizeof v, 0);
     } else {
-      if (fd >= 0) fremovexattr(fd, kModeAttr);
-      else removexattr(host_path, kModeAttr);
+      r = fd >= 0 ? fremovexattr(fd, kModeAttr) : removexattr(host_path, kModeAttr);
+      if (r && (errno == ENODATA || errno == ENOTSUP)) r = 0;
+    }
+    if (r) {
+      // Do not report a successful chmod with a stale or missing guest mode.
+      int error = errno;
+      if (fd >= 0) fchmod(fd, st.st_mode & 07777);
+      else {
+        struct ::stat now;
+        if (!lstat(host_path, &now) && now.st_dev == st.st_dev && now.st_ino == st.st_ino)
+          chmod(host_path, st.st_mode & 07777);
+      }
+      return err(error);
     }
   }
   return 0;

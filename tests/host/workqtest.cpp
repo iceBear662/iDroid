@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <string>
 #include <cstdint>
 #include <initializer_list>
 #include <cstdio>
@@ -904,6 +905,48 @@ uint64_t g_open_paths[2] = {0, 0};
   for (;;) asm volatile("wfe");
 }
 
+// Use the real open path and Linux xattrs in a fork so the identity and
+// root change cannot affect the other workqueue and file-lock cases.
+bool test_virtual_open_modes() {
+  using namespace idroid;
+  trap::init_status_lock();
+  const char* base = getenv("TMPDIR");
+  if (!base || !*base || access(base, W_OK)) base = access("/tmp", W_OK) ? "/data/local/tmp" : "/tmp";
+  char dir[4096];
+  int n = snprintf(dir, sizeof dir, "%s/wq_modes_XXXXXX", base);
+  if (n < 0 || n >= static_cast<int>(sizeof dir) || !mkdtemp(dir)) return false;
+  path::set_root(dir);
+  darwin::g_macos_ssv = true;
+  proc::cred().euid = 501;
+  proc::cred().egid = 20;
+  std::string file = std::string(path::root()) + "/data", fresh = file + "-new";
+  int fd = open(file.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+  auto expect = [&](const std::string& name, int flags, int want) {
+    int opened = trap::spawn_open(name.c_str(), flags, 0600);
+    int got = opened < 0 ? errno : 0;
+    if (opened >= 0) close(opened);
+    if (got != want) fprintf(stderr, "virtual open %#x: got %d expected %d\n", flags, got, want);
+    return got == want;
+  };
+  char byte = 0;
+  bool ok = fd >= 0 && write(fd, "x", 1) == 1 &&
+      !darwin::set_owner(nullptr, fd, 501, 20) &&
+      !darwin::set_guest_mode(nullptr, fd, 0) &&
+      expect(file, O_RDONLY, EACCES) && pread(fd, &byte, 1, 0) == 1 && byte == 'x' &&
+      !darwin::set_guest_mode(nullptr, fd, 0200) &&
+      expect(file, O_WRONLY, 0) && expect(file, O_RDWR, EACCES) &&
+      !darwin::set_guest_mode(nullptr, fd, 0400) &&
+      expect(file, O_WRONLY | O_TRUNC, EACCES) && pread(fd, &byte, 1, 0) == 1 &&
+      !darwin::set_guest_mode(path::root(), -1, 0555) &&
+      expect(file, O_RDONLY | O_CREAT, 0) && expect(fresh, O_CREAT | O_WRONLY, EACCES);
+  if (fd >= 0) close(fd);
+  unlink(fresh.c_str());
+  unlink(file.c_str());
+  rmdir(dir);
+  if (!ok) fprintf(stderr, "virtual open mode regression failed\n");
+  return ok;
+}
+
 bool test_blocking_open_exlock_admission() {
   using namespace idroid;
   threads::g_max_active_constrained_override = 2;
@@ -1464,6 +1507,7 @@ int main() {
   if (!run_in_fork(test_kqueue_close_reclaims_slots_and_knotes)) return 1;
   if (!run_in_fork(test_constrained_cap_and_blocking)) return 1;
   if (!run_in_fork(test_blocking_writev_admission)) return 1;
+  if (!run_in_fork(test_virtual_open_modes)) return 1;
   if (!run_in_fork(test_blocking_open_exlock_admission)) return 1;
   if (!run_in_fork(test_blocking_connectx_admission)) return 1;
   if (!run_in_fork(test_nonblocking_socket_preserves_cap)) return 1;

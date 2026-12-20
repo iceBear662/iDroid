@@ -985,7 +985,18 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
       return Sys::fail(d::err(error));
     }
   }
-  if (fd >= 0 && narrow && creating) d::set_guest_mode(nullptr, fd, want);
+  if (fd >= 0 && narrow && creating) {
+    // Do not put group/other bits masked by umask back into the virtual mode.
+    struct stat st;
+    int error = fstat(fd, &st) ? d::err(errno)
+                               : d::set_guest_mode(nullptr, fd, want & (st.st_mode | 07000));
+    if (error) {
+      // Keep a newly created file restricted even if xattr publication failed.
+      fchmod(fd, 0);
+      close(fd);
+      return Sys::fail(error);
+    }
+  }
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   ILOG(kPath, "open %s -> %d", host_path, fd);
   return host(fd);

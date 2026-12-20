@@ -2389,7 +2389,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       uint32_t want = static_cast<uint32_t>(a[ext ? 3 : isat ? 2 : 1]) & 07777;
       if (ext && static_cast<int32_t>(a[3]) == -1) want = 0777;
       if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
-      if ((want & 0700) != 0700) d::set_guest_mode(hp, -1, want);
+      if ((want & 0700) != 0700) {
+        int dir = open(hp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dir < 0) { *out = Sys::fail(d::err(errno)); return true; }
+        struct stat st;
+        e = fstat(dir, &st) ? d::err(errno)
+                            : d::set_guest_mode(nullptr, dir, want & (st.st_mode | 07000));
+        if (e) fchmod(dir, 0);
+        close(dir);
+        if (e) { *out = Sys::fail(e); return true; }
+      }
       uint32_t uid = proc::cred().euid, gid = proc::cred().egid;
       if (ext && proc::cred().euid == 0) {
         auto given = [](uint64_t v) { uint32_t x = static_cast<uint32_t>(v); return x != 0xffffffffu && x != proc::kAuthIdNone; };

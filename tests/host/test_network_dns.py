@@ -103,6 +103,8 @@ import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.nio.channels.FileChannel;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -169,16 +171,33 @@ public final class NetworkDnsReplay {
         Files.delete(staging);
     }
 
+    static Object fileKey(Path file) throws Exception {
+        Object key = Files.readAttributes(file, BasicFileAttributes.class).fileKey();
+        check(key != null, "filesystem has no stable file key");
+        return key;
+    }
+
     static void duplicate(List<LinkProperties> first, List<LinkProperties> next, byte[] wanted)
             throws Exception {
         update(first);
         expect(wanted);
-        Path saved = Files.createLink(dns.getParent().resolve("saved-dns"), dns);
-        block();
-        update(next);
-        expect(wanted);
-        check(Files.isSameFile(saved, dns), "duplicate replaced the publication");
-        check(Files.exists(staging.resolve("busy")), "duplicate touched staging");
+        // An open descriptor prevents reuse of the original inode even
+        // when Android refuses a hard link in app storage.
+        try (FileChannel held = FileChannel.open(dns)) {
+            Path saved;
+            try {
+                saved = Files.createLink(dns.getParent().resolve("saved-dns"), dns);
+            } catch (AccessDeniedException denied) {
+                saved = null;
+            }
+            Object before = saved == null ? fileKey(dns) : null;
+            block();
+            update(next);
+            expect(wanted);
+            check(held.isOpen() && (saved != null ? Files.isSameFile(saved, dns)
+                    : before.equals(fileKey(dns))), "duplicate replaced the publication");
+            check(Files.exists(staging.resolve("busy")), "duplicate touched staging");
+        }
     }
 
     static List<LinkProperties> networks(String kind) throws Exception {
@@ -238,7 +257,15 @@ public final class NetworkDnsReplay {
         List<LinkProperties> p = policy(policy);
         byte[] wanted = policy.equals("plain") ? FIRST : new byte[0];
 
-        if (scenario.equals("duplicate")) {
+        if (scenario.equals("key-control")) {
+            Files.write(dns, FIRST);
+            try (FileChannel held = FileChannel.open(dns)) {
+                Object before = fileKey(dns);
+                Files.write(staging, FIRST);
+                Files.move(staging, dns, StandardCopyOption.REPLACE_EXISTING);
+                check(held.isOpen() && !before.equals(fileKey(dns)), "identical replacement not detected");
+            }
+        } else if (scenario.equals("duplicate")) {
             duplicate(p, p, wanted);
         } else if (scenario.equals("missing")) {
             update(p);
@@ -333,6 +360,9 @@ class NetworkDnsTest(unittest.TestCase):
             result = subprocess.run(["java", "-cp", self.classes, "dev.idroid.panel.NetworkDnsReplay",
                                      home, scenario, policy], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_file_key_detects_same_content_replacement(self):
+        self.replay("key-control")
 
     def test_duplicate_servers_survive_staging_failure(self):
         self.replay("duplicate")

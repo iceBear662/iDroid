@@ -26,6 +26,19 @@ with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp)
     src, dst = folder / "src", folder / "alias"
     src.write_bytes(b"one")
+    mask = os.umask(0o077)
+    try:
+        masked = folder / "masked"
+        os.close(os.open(masked, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o466))
+        if masked.stat().st_mode & 0o777 != 0o400:
+            failures.append("file umask")
+        sub = folder / "masked-dir"
+        sub.mkdir(0o577)
+        if sub.stat().st_mode & 0o777 != 0o500:
+            failures.append("directory umask")
+        sub.chmod(0o700)
+    finally:
+        os.umask(mask)
 
     def opened(flags):
         os.close(os.open(src, flags))
