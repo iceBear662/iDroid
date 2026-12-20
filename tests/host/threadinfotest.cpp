@@ -442,8 +442,20 @@ static void check_method_replies() {
         uint64_t notifier = 0;
         mig::serve(ctx, mig::Kobj::kIoConnect, rq, reply[i], cap, &sizes[i], &notifier);
       }
-      if (sizes[0] != 64 || sizes[1] != sizes[0] || memcmp(reply[0], reply[1], 80) ||
-          iokit::direct_count != (cap >= 64)) {
+      // P0-3a: an answer's 36-byte simple prefix is the minimum. With less room the
+      // reply is dropped; if the 64-byte full answer does not fit, the reply becomes
+      // a 36-byte KERN_RESOURCE_SHORTAGE instead of an over-capacity size.
+      const uint32_t expected = cap < 36 ? 0 : cap < 64 ? 36 : 64;
+      int32_t ret[2] = {};
+      if (cap >= 36) {
+        memcpy(&ret[0], reply[0] + 32, sizeof ret[0]);
+        memcpy(&ret[1], reply[1] + 32, sizeof ret[1]);
+      }
+      if (sizes[0] != expected || sizes[1] != sizes[0] ||
+          memcmp(reply[0], reply[1], 80) ||
+          iokit::direct_count != (cap >= 64) ||
+          (cap >= 36 && cap < 64 &&
+           (ret[0] != 6 /*KERN_RESOURCE_SHORTAGE*/ || ret[1] != ret[0]))) {
         check(false, "IOConnect reply and trailer");
         return;
       }
