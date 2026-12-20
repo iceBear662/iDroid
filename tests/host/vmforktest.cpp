@@ -144,8 +144,28 @@ static bool child_shares() {
   return m[0] == 0x11 && m[1] == 0x22;
 }
 
+static bool remote_window_skipped() {
+  constexpr uint64_t kRemoteLo = 0x410000000ull;
+  constexpr uint64_t kRemoteHi = 0x4f0000000ull;
+  auto overlaps = [&](uint64_t a, uint64_t len) {
+    return a < kRemoteHi && a + len > kRemoteLo;
+  };
+  // A hint inside the window and a range that would span the window must both
+  // be moved outside it; memobj's claim_free relies on those pages being free.
+  uint64_t a = vm::allocate(vm::kPage, kRemoteLo, vm::kPage, false);
+  bool ok = a && !overlaps(a, vm::kPage);
+  if (a) vm::mark(a, vm::kPage, false);
+  constexpr uint64_t kLen = 4 * vm::kPage;
+  a = vm::allocate(kLen, kRemoteLo - 2 * vm::kPage, vm::kPage, false);
+  ok = ok && a && !overlaps(a, kLen);
+  if (a) vm::mark(a, kLen, false);
+  return ok;
+}
+
 int main() {
   constexpr int kRounds = 40;
+  check(remote_window_skipped(),
+        "the general allocator does not return the window reserved for remote mappings");
   int bad = fork_during(mark_loop, kRounds, child_marks);
   printf("  allocator: %d of %d children stopped or failed\n", bad, kRounds);
   check(bad == 0, "a child forked while another thread holds the allocator's lock allocates");

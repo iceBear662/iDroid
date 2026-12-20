@@ -283,6 +283,8 @@ uint64_t mapped_bytes() {
 
 uint64_t find_free_run_locked(uint64_t from, uint64_t to, uint64_t n, uint64_t step) {
   constexpr uint64_t kBasePage = kGuestLo / kPage;
+  constexpr uint64_t kRemoteLoPage = (memobj::kRemoteLo - kGuestLo) / kPage;
+  constexpr uint64_t kRemoteHiPage = (memobj::kRemoteHi - kGuestLo) / kPage;
   auto align_up = [step](uint64_t x) -> uint64_t {
     if (step == 1) return x;
     uint64_t rem = (kBasePage + x) & (step - 1);
@@ -290,6 +292,13 @@ uint64_t find_free_run_locked(uint64_t from, uint64_t to, uint64_t n, uint64_t s
   };
   uint64_t p = align_up(from);
   while (p <= to && n <= to - p) {
+    // Ordinary allocations must not consume the window reserved for memobj
+    // remote maps. A hint or a spanning search may start in it; resume after
+    // the window and let the normal allocator choose a free address there.
+    if (p < kRemoteHiPage && p + n > kRemoteLoPage) {
+      p = align_up(kRemoteHiPage);
+      continue;
+    }
     uint64_t w = p >> 6;
     uint64_t bit = p & 63;
     uint64_t rem = g_bits[w] >> bit;
