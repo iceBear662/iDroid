@@ -244,3 +244,18 @@
   `ikernel.log` 的 guest fault=0、signal 11=0。**ChatGPT 白屏已由 575/576
   对照确认为 576 回归（具体提交未二分）**；当前已回退 575，数据 inode
   1280068/官方 1154 保持。见同目录 KNOWN_ISSUES 第 2/4 节。
+- **2026-12-20 15:15 修复候选 577**：同法 bisect 到首个坏提交
+  `fb1ecff8`（good `88ca5b10`，bad `2cd125d3`；22 秒计数 0/0、3/6、2/4）。
+  根因：`fb1ecff8` 给 `realize_remote_map` 加了 `claim_free`，但普通大
+  `mmap`（`do_mmap` → `vm::allocate`）会用落在 [0x410000000,0x4f0000000)
+  的 hint/搜索地址，把 remote window 的 0x410000000 先标记 used，导致
+  remote mapping 拒绝安装，Helper SIGSEGV。修复 `1279ba8a`：
+  `find_free_run_locked` / `do_mmap` 的普通分配避开 remote window，并加
+  `vmforktest` host 回归断言。候选 **577 `lab-codex-helper-exit-fix`**，
+  APK `e86734e2…`，kernel `20e54dc4…`，数据 inode 1280068/官方 1154 保持。
+  实机 ChatGPT 22 秒内恢复原登录会话、kernel fault=0/0；host rc=0、
+  runtime 1 轮 8/8 + 10 轮 80/80、FS-device rc=0；`fs_semantics` 仍仅已知
+  link EACCES。修复源 `codex/helper-exit-fix` `1279ba8a`；验证分支
+  `codex/device-validation` `6b0268a1`（fix cherry-pick `e51c9a64`），文档
+  `docs/handoff/device-validation-next/FIX_577.md`。**不标 stable**；Helper
+  退出残留未重测，未做长稳。
