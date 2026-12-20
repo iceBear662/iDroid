@@ -271,3 +271,27 @@ func TestExtractPreservesSetuidAndSetgid(t *testing.T) {
 		t.Fatalf("owner xattr = %d:%d, want 0:80", uid, gid)
 	}
 }
+
+func TestAliasFailurePreservesDestination(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "kept")
+	if err := os.WriteFile(dst, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := linkOrCopy(filepath.Join(dir, "missing"), dst); err == nil {
+		t.Fatal("missing source accepted")
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "old" {
+		t.Fatalf("existing destination lost: %q %v", got, err)
+	}
+	src := filepath.Join(dir, "fresh")
+	if err := os.WriteFile(src, []byte("new"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := linkOrCopy(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "new" {
+		t.Fatalf("replacement: %q %v", got, err)
+	}
+}

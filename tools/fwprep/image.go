@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -201,6 +202,8 @@ type fileTarget struct {
 type entryFilter func(dir string, entries []apfs.Entry) []apfs.Entry
 
 type extractOptions struct {
+	cacheRoot  string // only immutable install cache files can use relative aliases
+	cacheDir   string
 	filter     entryFilter
 	afterWrite func(path string) error // once per inode, before making other names
 	// meta: the files' and folders' extended attributes and modification times too, and the
@@ -448,7 +451,7 @@ func (e *extractor) unpack(r volumeReader, buf []byte, job fileJob) error {
 		return fmt.Errorf("%s: %w", job.rel, first.err)
 	}
 	if job.path != first.path {
-		if err := linkOrCopy(first.path, job.path); err != nil {
+		if err := e.publishAlias(first.path, job.path); err != nil {
 			return err
 		}
 		return markDownload(job.path, e.quarantine)
@@ -458,18 +461,63 @@ func (e *extractor) unpack(r volumeReader, buf []byte, job fileJob) error {
 
 // Android may deny hard links to an app. A copy needs the complete file too.
 func linkOrCopy(from, to string) error {
+	return (extractOptions{}).publishAlias(from, to)
+}
+
+func (o extractOptions) publishAlias(from, to string) error {
+	if from == to {
+		_, err := os.Lstat(from)
+		return err
+	}
 	err := os.Link(from, to)
 	if err == nil {
 		return nil
 	}
-	// A denied link may not have checked whether the destination exists.
-	if removeErr := os.Remove(to); removeErr != nil && !os.IsNotExist(removeErr) {
-		return removeErr
+	if !os.IsExist(err) && !os.IsPermission(err) && !errors.Is(err, syscall.EXDEV) && !errors.Is(err, syscall.ENOTSUP) {
+		return err
 	}
-	if os.IsExist(err) && os.Link(from, to) == nil {
+	// A failed link does not authorize deleting the old destination. Stage
+	// both replacement links and copies privately, including on retry.
+	src, err := os.Lstat(from)
+	if err != nil {
+		return err
+	}
+	if !src.Mode().IsRegular() {
+		return fmt.Errorf("expected regular alias source %s", from)
+	}
+	if dst, err := os.Lstat(to); err == nil && os.SameFile(src, dst) {
 		return nil
 	}
-	return copyFile(from, to)
+	tmp, err := os.MkdirTemp(filepath.Dir(to), ".fwprep-alias-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	staged := filepath.Join(tmp, "entry")
+	if err := os.Link(from, staged); err != nil {
+		if !os.IsPermission(err) && !errors.Is(err, syscall.EXDEV) && !errors.Is(err, syscall.ENOTSUP) {
+			return err
+		}
+		// patchCache updates the canonical file in place after extraction.
+		// Only immutable cache aliases inside the same install tree can point
+		// to it. Ordinary extracted files must survive independent removal.
+		if o.cacheDir != "" && filepath.Dir(from) == o.cacheDir && cacheFileName.MatchString(filepath.Base(from)) {
+			rel, err := filepath.Rel(o.cacheRoot, to)
+			if err != nil || !filepath.IsLocal(rel) {
+				return fmt.Errorf("cache alias outside extraction root: %s", to)
+			}
+			target, err := filepath.Rel(filepath.Dir(to), from)
+			if err != nil {
+				return err
+			}
+			if err := os.Symlink(target, staged); err != nil {
+				return err
+			}
+		} else if err := copyFile(from, staged); err != nil {
+			return err
+		}
+	}
+	return os.Rename(staged, to)
 }
 
 func (e *extractor) file(r volumeReader, buf []byte, id uint64, path string) error {

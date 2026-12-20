@@ -73,6 +73,7 @@
 #include "isa_compat.h"
 #include "kevent.h"
 #include "proc.h"
+#include "guest_parent.h"
 #include "trap.h"
 #include "vm.h"
 #include "gen/trap_names.inc"
@@ -471,7 +472,7 @@ bool needs_write(int flags) {
 
 // The guest's mode can be narrower than the host owner's. Only check
 // virtualized regular files, using the opened inode, not a mutable name.
-int write_denied(const char* path, int fd, uid_t uid, gid_t gid) {
+int open_denied(const char* path, int fd, uid_t uid, gid_t gid, int flags) {
   if (!uid) return 0;
   uint16_t mode;
   ssize_t n = fd >= 0 ? fgetxattr(fd, d::kModeAttr, &mode, sizeof mode)
@@ -484,10 +485,12 @@ int write_denied(const char* path, int fd, uid_t uid, gid_t gid) {
   struct stat st;
   if ((fd >= 0 ? fstat(fd, &st) : stat(path, &st)) < 0) return errno;
   if (!S_ISREG(st.st_mode)) return 0;
-  if (unreadable) return (st.st_mode & 0600) == 0200 ? 0 : EACCES;
+  const bool read = (flags & O_ACCMODE) != O_WRONLY;
+  if (unreadable) return !read && (st.st_mode & 0600) == 0200 ? 0 : EACCES;
   d::apply_guest_mode(st, path, fd, true, true, false);
   int shift = uid == st.st_uid ? 6 : gid == st.st_gid || proc::has_supplementary(st.st_gid) ? 3 : 0;
-  return (mode & (2 << shift)) ? 0 : EACCES;
+  const int required = (read ? 4 : 0) | (needs_write(flags) ? 2 : 0);
+  return ((mode >> shift) & required) == required ? 0 : EACCES;
 }
 
 // Only one slot left. Keep the O_PATH reference in a private file
@@ -516,15 +519,19 @@ int reopen_last_slot(int path, int flags) {
   return result;
 }
 
-// For an ordinary destructive open, pin the inode before checking the
+// For an ordinary checked open, pin the inode before checking the
 // virtual mode. Closing O_PATH cannot release POSIX record locks. Keep
 // the private slot protected, but do not hold the guard over a FIFO open.
-int checked_write_open(const char* name, int flags, mode_t mode, bool& created) {
+int checked_guest_open(const char* name, int flags, mode_t mode, bool& created) {
   const auto& cr = proc::cred();
   // resolve_impl maps these fixed system devices directly to the host.
   // They carry no guest mode and need only the returned slot, even for
   // a SETEXEC redirection with one descriptor left. Never match /dev/fd.
-  if (!cr.euid || !needs_write(flags) || (flags & O_PATH) ||
+  // Include macOS data reads in the same inode-pinned check. A tentative
+  // read followed by close on denial would drop the caller's POSIX locks.
+  const bool check_read = d::g_macos_ssv && !(flags & O_DIRECTORY) &&
+                          strncmp(name, "/dev/", 5) && !d::is_macos_sealed_host_path(name);
+  if (!cr.euid || (!needs_write(flags) && !check_read) || (flags & O_PATH) ||
       !strcmp(name, "/dev/null") || !strcmp(name, "/dev/zero") ||
       !strcmp(name, "/dev/random") || !strcmp(name, "/dev/urandom") ||
       !strcmp(name, "/dev/tty") || !strcmp(name, "/dev/full") ||
@@ -542,7 +549,7 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
       may_block_fifo = stat(name, &st) == 0 && S_ISFIFO(st.st_mode);
     }
     threads::BlockingGuard bg(may_block_fifo);
-    return open(name, flags, mode);
+    return open_known(name, flags, mode, created);
   }
   int pinned;
   int reopen = flags & ~(O_CREAT | O_EXCL | O_NOFOLLOW);
@@ -574,7 +581,7 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
         char link[64];
         path::format_proc_self_fd(link, sizeof link, path);
         shm::Hold mode_guard(*g_open_mode_lock);
-        int error = write_denied(link, -1, cr.euid, cr.egid);
+        int error = open_denied(link, -1, cr.euid, cr.egid, flags);
         int fd = -1;
         if (!error) {
           // Return the lowest free slot, including a closed stdout.
@@ -666,9 +673,9 @@ int acquire_open(void* arg) {
   bool creating;
   int fd = open_known(r.path, flags, r.mode, creating);
   if (fd < 0) return errno;
-  if (!creating && needs_write(r.flags) && r.uid) {
+  if (!creating && r.uid && !(r.flags & O_PATH) && (needs_write(r.flags) || d::g_macos_ssv)) {
     shm::Hold mode_guard(*g_open_mode_lock);
-    if (int e = write_denied(nullptr, fd, r.uid, r.gid)) return e;
+    if (int e = open_denied(nullptr, fd, r.uid, r.gid, r.flags)) return e;
   }
   if (r.flags & O_TRUNC) {
     struct stat st;
@@ -676,9 +683,9 @@ int acquire_open(void* arg) {
     if (S_ISDIR(st.st_mode)) return EISDIR;
   }
   if (flock(fd, r.op | ((r.flags & O_NONBLOCK) ? LOCK_NB : 0))) return errno;
-  if (!creating && needs_write(r.flags) && r.uid) {
+  if (!creating && r.uid && !(r.flags & O_PATH) && (needs_write(r.flags) || d::g_macos_ssv)) {
     shm::Hold mode_guard(*g_open_mode_lock);
-    if (int e = write_denied(nullptr, fd, r.uid, r.gid)) return e;
+    if (int e = open_denied(nullptr, fd, r.uid, r.gid, r.flags)) return e;
   }
   // O_RDONLY alone does not check write access. Do that here, after
   // the lock wait and before sending anything to the caller. A failed
@@ -850,7 +857,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   }
   uint32_t want = static_cast<uint32_t>(mode) & 07777;
   bool narrow = (lflags & O_CREAT) && (want & 0600) != 0600;
-  bool creating = (lflags & O_CREAT) && access(host_path, F_OK) != 0;
+  bool creating = false;
   bool raw;
   uint32_t rdev;
   char image[path::kMax];
@@ -969,8 +976,9 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   mode_t create_mode = narrow ? (want | 0600) : want;
   VolumeAccess opening(host_path);
   if (!opening) return Sys::fail(d::EBUSY_);
+  if (int error = restrict_creation(open_name, lflags)) return Sys::fail(d::err(error));
   int fd = lock ? locked_open(th, open_name, lflags, create_mode, lock, creating, pinned)
-                : checked_write_open(open_name, lflags, create_mode, creating);
+                : checked_guest_open(open_name, lflags, create_mode, creating);
   if (fd >= 0 && download::writer(g_exe_path, host_path, lflags)) {
     if (int error = download::lock_writer(fd, host_path)) {
       close(fd);
@@ -2461,6 +2469,10 @@ void open_after_fork(bool child) {
 }
 
 int spawn_open(const char* name, int flags, unsigned mode) {
+  if (int error = restrict_creation(name, flags)) {
+    errno = error;
+    return -1;
+  }
   // As do_open: nothing written, made or truncated on a read-only volume (an attached disk
   // image, whose files an eject or the next boot deletes; the sealed System volume), and under
   // /Volumes opened through its pinned folder with nothing held (pin_volume_path).
@@ -2471,7 +2483,7 @@ int spawn_open(const char* name, int flags, unsigned mode) {
       errno = pin.err;
       return -1;
     }
-    if (pin.fd >= 0) return checked_write_open(pin.name, flags, mode, created);
+    if (pin.fd >= 0) return checked_guest_open(pin.name, flags, mode, created);
     if (d::is_read_only_host_path(name)) {
       errno = EROFS;
       return -1;
@@ -2482,7 +2494,7 @@ int spawn_open(const char* name, int flags, unsigned mode) {
     errno = EBUSY;
     return -1;
   }
-  return checked_write_open(name, flags, mode, created);
+  return checked_guest_open(name, flags, mode, created);
 }
 
 Sys checked_truncate(const char* name, int64_t length) {
@@ -2507,7 +2519,7 @@ Sys checked_truncate(const char* name, int64_t length) {
     char link[64];
     path::format_proc_self_fd(link, sizeof link, path);
     shm::Hold mode_guard(*g_open_mode_lock);
-    int error = write_denied(link, -1, r.uid, r.gid);
+    int error = open_denied(link, -1, r.uid, r.gid, O_WRONLY);
     if (!error && truncate(link, r.length)) error = errno;
     close(path);
     return error;
@@ -4170,7 +4182,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           *stale_out = false;
           return -1;
         }
-        int fd = checked_write_open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0, created);
+        int fd = checked_guest_open(host, (lflags & ~(O_CREAT | O_TRUNC)) | O_CLOEXEC, 0, created);
         if (fd < 0) {
           const int e = errno;
           *err_out = d::err(e);

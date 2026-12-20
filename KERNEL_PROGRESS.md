@@ -194,3 +194,13 @@
 - JDK 和 Android SDK 37.0 编译 55 个 Java 测试类，49 项通过（39 常规、HostPrivilege、7 HID、GpuDriver、InstallHistory）。LogTail 遇到 android.jar Uri.Builder Stub，另 5 项 AudioEof、ExitReport、FirmwareResume、HapticTiming、InstallShare 依赖 Android 运行时。未按通过计。
 - native.log 单源 C++ 33 项，18 项通过，signtest 两处只读目录断言失败，14 项依赖 Linux/Android 接口。用本机 NDK 头文件和库配合 Zig 对这 14 项及 audiolinktest 做 Android ARM64 API 33 交叉编译，cross.log 15/15 链接成功，尚未在 Android 上运行。未跑完整 scripts/test-host.sh、ABI 和设备专用测试。
 - fwprep-apfs.log 用 tools/fwprep/with-apfs.sh 纳入仓库 APFS 补丁，Go 顶层 117 通过、8 失败、1 个 TestHelperDMG 跳过。失败分组如下。权限相关 TestDeviceIdentityPreservesUnreadableFile、TestSparseBundleUnreadableBand、TestDisableDaemonsPreservesExistingOnFailure、TestPrepareMacOSDataUmaskAndLaunchAgents、TestLegacyStoreMigrationRetry。硬链接或别名一致性 TestExtractWorkers、TestInstallSubcache（别名仍为旧值，需复核复制回退）。TestDMGVolumes 的 HFS+ 和 APFS 均在 hdiutil create 失败。下一步先隔离文件语义问题，保留原断言，在支持硬链接和权限的主机对照，随后才可评价候选。
+
+### 2026-12-20 文件语义修复（本机源码验证，未部署）
+
+- FS1 普通 macOS 数据读取复用 O_PATH 固定的 inode 权限检查，带锁打开在等待前后重查。虚拟模式下 O_RDWR 同时要求读写，O_RDONLY|O_TRUNC 要求读写，truncate 只要求写。保留 root、设备和现有 fd 行为。fs_permissions_fixture 覆盖 512 种权限、组、补充组、其他用户及 root，已通过。bsd.cpp Android ARM64 交叉编译通过。需在新版实测打开开销及只读路径，旧版 000 可读仍是对照。
+
+- FS2 显式虚拟化目录新增写入与搜索权限检查，覆盖创建、删除、重命名两端、链接及克隆目标等。禁止创建时仍允许打开已有文件，去掉 O_CREAT 防止并发删除后意外新建。普通创建改用排他尝试确定归属。FS1 测试扩展只读目录及现有文件分支通过，bsd.cpp、bsd_fs.cpp 目标编译通过。仍需实测文件系统并发与目录移动。
+
+- FS3 linkat 默认处理末端链接本身，识别 FOLLOW 与 NOFOLLOW_ANY，拒绝未知位。WebKit 回退加锁后复查 inode，限制计数溢出及重复发布。保留 pathtest 要求的无关目录 EACCES，未用文件复制冒充普通硬链接。Android ARM64 bsd_fs.cpp 编译与 pathtest 链接成功。新增 tests/guest/fs_semantics.py，当前旧内核复现 000 读取、只写 RDWR、只读目录三类变更及 link 共 6 处失败，见 fs-review/old-fs.log。
+
+- FS4 fwprep 保留原生硬链接优先，替换时在目标目录私有临时目录暂存，失败保留旧目标。宿主拒绝链接时，仅安装树内不可变 dyld cache 的别名使用相对符号链接，共享安装后原位补丁，其余文件保留独立复制。TestInstallSubcache 和新增目的文件保护测试通过。umask 022 重跑 TestPrepareMacOSDataUmaskAndLaunchAgents 通过（原会话 077 影响测试准备，未改系统设置）。TestExtractWorkers 在旧客体仍无法获得原生硬链接。

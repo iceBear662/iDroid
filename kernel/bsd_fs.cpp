@@ -39,6 +39,7 @@
 #include "sandbox.h"
 #include "trap.h"
 #include "proc.h"
+#include "guest_parent.h"
 #include "sem.h"
 #include "signals.h"
 #include "shm.h"
@@ -2384,6 +2385,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       VolumePlaces places(hp);  // checked and made with no attach placing a volume between
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      if ((e = parent_denied(hp))) { *out = Sys::fail(d::err(e)); return true; }
       uint32_t want = static_cast<uint32_t>(a[ext ? 3 : isat ? 2 : 1]) & 07777;
       if (ext && static_cast<int32_t>(a[3]) == -1) want = 0777;
       if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
@@ -2420,6 +2422,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       struct stat st;
       if (lstat(hp2, &st) == 0) { *out = Sys::fail(d::EEXIST_); return true; }
       // Only root keeps the source's owners; anyone else owns the copy.
+      if ((e = parent_denied(hp2))) { *out = Sys::fail(d::err(e)); return true; }
       e = clone_tree(hp, hp2, (fl & 2) || proc::cred().euid != 0);
       ILOG(kLoad, "clonefile %s -> %s flags %#x: %d", hp, hp2, fl, e);
       *out = e ? Sys::fail(e) : Sys::ok();
@@ -2430,6 +2433,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
+      if ((e = parent_denied(hp))) { *out = Sys::fail(d::err(e)); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = host(rmdir(hp));
       return true;
@@ -2439,6 +2443,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
+      if ((e = parent_denied(hp))) { *out = Sys::fail(d::err(e)); return true; }
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
@@ -2467,6 +2472,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (d::is_read_only_host_path(hp) || d::is_read_only_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies_rename(hp, hp2, proc::cred().euid, proc::cred().egid))) { *out = Sys::fail(e); return true; }
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
+      if ((e = parent_denied(hp))) { *out = Sys::fail(d::err(e)); return true; }
+      if ((e = parent_denied(hp2))) { *out = Sys::fail(d::err(e)); return true; }
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
       if (fl & ~(0x6u | 0x10u)) ILOG(kMissing, "renameatx_np flags %#x", fl);
       *out = rename_files(hp, hp2, lf);
@@ -2479,13 +2486,21 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       VolumePlaces places(hp);
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      if ((e = parent_denied(hp))) { *out = Sys::fail(d::err(e)); return true; }
       *out = host(symlink(gstr(target), hp));
       return true;
     }
     case B_link: case B_linkat: {
-      bool isat = n == B_linkat;
-      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp)) ||
-          (e = at(isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
+      const bool isat = n == B_linkat;
+      // Darwin sys/fcntl.h: linkat defaults to linking the symlink itself.
+      // link retains the legacy follow behavior.
+      constexpr uint32_t follow = 0x40, no_links = 0x800;
+      const uint32_t flags = isat ? static_cast<uint32_t>(a[4]) : follow;
+      if (flags & ~(follow | no_links)) { *out = Sys::fail(d::EINVAL_); return true; }
+      if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0],
+                  flags & follow, hp, nullptr, flags & no_links)) ||
+          (e = at(isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_, a[isat ? 3 : 1],
+                  false, hp2, nullptr, flags & no_links))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true) || sandbox::host_path_denied(hp2, true)) {
         *out = Sys::fail(d::EPERM_);
         return true;
@@ -2493,6 +2508,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       VolumePlaces places(hp2);
       if (d::is_read_only_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EXDEV_); return true; }
+      if ((e = parent_denied(hp2))) { *out = Sys::fail(d::err(e)); return true; }
       if (link(hp, hp2) == 0) *out = Sys::ok();
       else {
         e = path::link_fallback(hp, hp2, errno);
@@ -2873,6 +2889,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       VolumePlaces places(hp);
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      if ((e = parent_denied(hp))) { *out = Sys::fail(d::err(e)); return true; }
       *out = host(mkfifo(hp, static_cast<mode_t>(a[1])));
       return true;
     }

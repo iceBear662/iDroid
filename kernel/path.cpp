@@ -359,7 +359,8 @@ int publish_blob(int fd, const char* src, const char* dst) {
   std::string body = src;
   uint32_t links = 1;
   if (body.find("/Blobs/.idroid/") != std::string::npos) {
-    if (fgetxattr(fd, darwin::kBlobLinks, &links, sizeof links) != sizeof links) return EIO;
+    if (fgetxattr(fd, darwin::kBlobLinks, &links, sizeof links) != sizeof links || !links) return EIO;
+    if (links >= UINT16_MAX) return EMLINK;  // Darwin stat64.st_nlink
   } else {
     struct stat st;
     if (fstat(fd, &st)) return errno;
@@ -479,12 +480,19 @@ int copy_jb_link(const char* src, const char* dst) {
 int link_fallback(const char* src, const char* dst, int error) {
   if (error != EACCES && error != EPERM) return error;
   if (strncmp(src, g_root, g_root_len) || src[g_root_len] != '/') return error;
+  if (strncmp(dst, g_root, g_root_len) || dst[g_root_len] != '/') return error;
   if (network_cache_link(src, dst)) {
     struct stat st;
     if (!lstat(dst, &st)) return EEXIST;
+    if (errno != ENOENT) return errno;
     int fd = open(src, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return errno;
-    error = flock(fd, LOCK_EX) ? errno : publish_blob(fd, src, dst);
+    // A competing publisher may have exchanged the hash for an alias
+    // while we waited. Never exchange a replacement into the old inode's slot.
+    struct stat held;
+    if (flock(fd, LOCK_EX) || fstat(fd, &held) || lstat(src, &st)) error = errno;
+    else if (held.st_dev != st.st_dev || held.st_ino != st.st_ino) error = EAGAIN;
+    else error = publish_blob(fd, src, dst);
     close(fd);
     return error;
   }

@@ -83,6 +83,7 @@ static bool cache_links(const char* base_guest, bool nested_records) {
   std::string source = std::string(base_guest) + "/Blobs/hash";
   std::string rec_guest = std::string(base_guest) + (nested_records ? "/Records/part/Resource/key-blob" : "/Records/key-blob");
   bool ok = path::link_fallback(hash.c_str(), record.c_str(), EACCES) == 0 && check(source.c_str(), 2);
+  if (ok) ok = path::link_fallback(body, record.c_str(), EPERM) == EEXIST && check(source.c_str(), 2);
   if (ok) ok = path::link_fallback(body, other.c_str(), EPERM) == 0 && check(source.c_str(), 3);
   if (ok) ok = check(rec_guest.c_str(), 3);
   if (path::unlink_file(record.c_str()) || !check(source.c_str(), 2)) ok = false;

@@ -114,7 +114,8 @@ func installEntries(system bool, cacheDir string) entryFilter {
 func installOptions(dest string, system bool, cacheDir string) extractOptions {
 	opts := extractOptions{filter: installEntries(system, cacheDir)}
 	if cacheDir != "" {
-		prefix := filepath.Join(dest, cacheDir) + "/"
+		opts.cacheRoot, opts.cacheDir = dest, filepath.Join(dest, cacheDir)
+		prefix := opts.cacheDir + "/"
 		host := HostOptions()
 		opts.afterWrite = func(path string) error {
 			if name, ok := strings.CutPrefix(path, prefix); ok && cacheFileName.MatchString(name) {
