@@ -182,3 +182,15 @@
 - gpu/perf 12 项通过 11 项。test_unreadable_file 期望 EACCES，实际读取成功。需区分临时文件权限与客体文件系统语义，未据此修改内核。
 - scripts 测试中断，无完整结论，清理时出现目录非空错误。恢复后需单独重跑。
 - 未构建内核或 APK，未启动本轮客体 8 项回归。历史 575 的 60 项次通过仅适用于旧版。当前候选未通过实机前验收。
+
+### 2026-12-20 恢复本机自动测试（ac0e1ba，与 b233349 仅进度不同）
+
+用户已允许补齐本机开发环境并运行测试。以下取代上一条暂停状态。未编译整套内核、未打包签名、未安装。工作分支尚未通过实机前验收。日志、独立环境和复跑说明在交接目录 continuation/local-b233349/README.md。只上传摘要。
+
+- 使用现有 Zig 0.14.1 增加隔离的 cc/c++，DNS 测试用本地接口声明链接系统 CoreFoundation。没有安装完整 Xcode。按 gpu/sources.lock 取 reims-vgpu 35ae0d81，应用涉及测试头文件的补丁，选用 c66e198 的父提交 e541b520 的 gpu-host.cpp 作旧实现对照。整套 GPU 补丁试应用遇到 jemalloc 冲突，不用于构建，完整 GPU 构建仍需核查。
+- scripts-retry.log 49/49 通过，Bash 3.2 语法检查通过。翻译 14/14、资源及日志脚本此前通过。host-final.log 共 73 个方法，69 通过，3 个 DNS 方法共 6 条失败（含子测试），1 个 Linux pidfd 跳过，0 error。13 项 GPU 信号及生命周期含历史对照均已运行。初次 Xcode 相关编译错误和 IPA 预检失败未再出现。
+- 更正前次 DNS 判断。失败在 Files.createLink，非文件移动。三个临时目录内独立 os.link 均报 EACCES。dns-filekey.py 在测试进程内改用打开的 FileChannel 固定旧文件并对比非空 fileKey，11/11 通过，仅作补充，原测试与生产代码未改。gpu-retry.log 11/12，test_unreadable_file 失败。独立复现 chmod 000 后 access(R_OK) 为假但打开读取成功。后续需核对 do_open 与 access_guest 虚拟权限判定，不能归为 GPU 性能异常。
+- tests/host 六个独立源码 fixture 全部通过，包括统计、P1、消息队列限制、运行时、发送期限和 spawn_lifetime。guest10.log 在现有 575 环境跑 10 × 8，70 通过，10 次 spawn_inheritance 失败。每轮低位收到 EOF，1024、1820、2100 未收到，显式继承和 dup2 控制符合预期。parent_exit_events 10/10。新版 close_unlisted 的抽取测试通过，仍需换新版重跑 80 项次。helper-smoke.log 只验证 shell 与 sleep 退出后的观察脚本，未关闭真实 ChatGPT。
+- JDK 和 Android SDK 37.0 编译 55 个 Java 测试类，49 项通过（39 常规、HostPrivilege、7 HID、GpuDriver、InstallHistory）。LogTail 遇到 android.jar Uri.Builder Stub，另 5 项 AudioEof、ExitReport、FirmwareResume、HapticTiming、InstallShare 依赖 Android 运行时。未按通过计。
+- native.log 单源 C++ 33 项，18 项通过，signtest 两处只读目录断言失败，14 项依赖 Linux/Android 接口。用本机 NDK 头文件和库配合 Zig 对这 14 项及 audiolinktest 做 Android ARM64 API 33 交叉编译，cross.log 15/15 链接成功，尚未在 Android 上运行。未跑完整 scripts/test-host.sh、ABI 和设备专用测试。
+- fwprep-apfs.log 用 tools/fwprep/with-apfs.sh 纳入仓库 APFS 补丁，Go 顶层 117 通过、8 失败、1 个 TestHelperDMG 跳过。失败分组如下。权限相关 TestDeviceIdentityPreservesUnreadableFile、TestSparseBundleUnreadableBand、TestDisableDaemonsPreservesExistingOnFailure、TestPrepareMacOSDataUmaskAndLaunchAgents、TestLegacyStoreMigrationRetry。硬链接或别名一致性 TestExtractWorkers、TestInstallSubcache（别名仍为旧值，需复核复制回退）。TestDMGVolumes 的 HFS+ 和 APFS 均在 hdiutil create 失败。下一步先隔离文件语义问题，保留原断言，在支持硬链接和权限的主机对照，随后才可评价候选。
